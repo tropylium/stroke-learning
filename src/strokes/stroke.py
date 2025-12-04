@@ -28,10 +28,20 @@ class Stroke(ABC):
         pass
 
     @abstractmethod
-    def draw(self, params: torch.Tensor, canvas_size: int) -> torch.Tensor:
+    def draw(
+        self, params: torch.Tensor, canvas_size: int, debug: bool = False
+    ) -> torch.Tensor:
         """
-        Draw a batch of strokes and return the result. The `params` should have shape (batch_size, param_dim). The output should have shape (batch_size, channels, height, width).
-        
+        Draw a batch of strokes and return the result. The `params` should have shape (batch_size, param_dim). The output should have shape (batch_size, channels, height, width). If `debug` is True, draw representative debug points on the canvas.
+
         If you heavily use torch operations in this function, it is recommended to annotate this function with torch.compile.
+        """
+        pass
+
+    @abstractmethod
+    def params_to_str(self, params: torch.Tensor) -> str:
+        """
+        Return a string representation of the parameters.
+        The parameters should have shape (batch_size, param_dim).
         """
         pass
