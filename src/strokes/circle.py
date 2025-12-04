@@ -1,0 +1,61 @@
+import torch
+
+from .stroke import Stroke
+from .utils import anti_alias
+
+
+class Circle(Stroke):
+    """
+    Draws a circle with position, radius, and color.
+    """
+    def __init__(self):
+        super().__init__()
+
+    @property
+    def param_dim(self) -> int:
+        return 6 # 2 (position) + 1 (radius) + 3 (color)
+
+    def generate_params(self, batch_size: int) -> torch.Tensor:
+        result = torch.rand(batch_size, self.param_dim)
+        radii = result[:, 2:3]
+        # make small circles more likely
+        # make zero size circles impossible
+        result[:, 2:3] = 0.01 + 0.99 * torch.exp(5 * radii) / torch.exp(torch.tensor(5))
+        return result
+
+    @torch.compile
+    def draw(self, params: torch.Tensor, canvas_size: int) -> torch.Tensor:
+        batch_size = params.shape[0]
+        center = params[:, :2]  # shape: (batch_size, 2)
+        radius = params[:, 2:3]  # shape: (batch_size, 1)
+        color = params[:, 3:6]   # shape: (batch_size, 3)
+
+        # Create coordinate grid (avoid flattening for better memory efficiency)
+        y, x = torch.meshgrid(
+            torch.linspace(0, 1, canvas_size, device=params.device),
+            torch.linspace(0, 1, canvas_size, device=params.device),
+            indexing='ij'
+        )
+        # Shape: (1, canvas_size, canvas_size) for broadcasting
+        x = x.unsqueeze(0)
+        y = y.unsqueeze(0)
+
+        # Compute distance from center for each pixel
+        # Broadcasting: (batch, 1, 1) with (1, H, W) -> (batch, H, W)
+        distance = torch.sqrt(
+            (x - center[:, 0:1, None])**2 + 
+            (y - center[:, 1:2, None])**2
+        )
+        
+        # Create mask where distance <= radius
+        mask = (distance <= radius.unsqueeze(-1))  # shape: (batch, H, W)
+        
+        # Initialize empty canvas and fill with color where mask is True
+        canvas = torch.zeros(batch_size, 3, canvas_size, canvas_size, device=params.device)
+        # Broadcast color (batch, 3, 1, 1) with mask (batch, 1, H, W)
+        canvas = color[:, :, None, None] * mask[:, None, :, :]
+        
+        # Apply anti-aliasing
+        canvas = anti_alias(canvas)
+
+        return canvas
