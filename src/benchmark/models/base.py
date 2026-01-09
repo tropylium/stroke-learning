@@ -38,12 +38,14 @@ class BaseModel(ABC):
         pass
     
     @abstractmethod
-    def query(self, image: Image.Image) -> str:
+    def query(self, content: list[dict]) -> str:
         """
-        Query the model with an image.
+        Query the model with mixed content (text and images).
         
         Args:
-            image: PIL Image to analyze
+            content: List of content items, each being either:
+                - {"type": "text", "text": "some text"}
+                - {"type": "image", "image": PIL.Image}
             
         Returns:
             The model's response as a string

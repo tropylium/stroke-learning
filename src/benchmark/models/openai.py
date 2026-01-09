@@ -34,16 +34,27 @@ class OpenAIModel(BaseModel):
             raise ValueError("OPENAI_API_KEY environment variable not set")
         self.client = openai.OpenAI(api_key=api_key)
 
-    def query(self, image: Image.Image) -> str:
+    def query(self, content: list[dict]) -> str:
         """
-        Send an image to the OpenAI API with the configured system prompt.
+        Send mixed content to the OpenAI API with the configured system prompt.
         
         Args:
-            image: PIL Image to analyze
+            content: List of content items with "type" and data
             
         Returns:
             The model's response as a string
         """
+        # Convert content to OpenAI format
+        user_content = []
+        for item in content:
+            if item["type"] == "text":
+                user_content.append({
+                    "type": "text",
+                    "text": item["text"]
+                })
+            elif item["type"] == "image":
+                user_content.append(image_to_oai_message(item["image"]))
+        
         # Prepare the messages
         messages = [
             {
@@ -52,9 +63,7 @@ class OpenAIModel(BaseModel):
             },
             {
                 "role": "user",
-                "content": [
-                    image_to_oai_message(image)
-                ]
+                "content": user_content
             }
         ]
 

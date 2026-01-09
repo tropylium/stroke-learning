@@ -11,9 +11,15 @@ image_path: null  # Must be provided via CLI: python benchmark.py image_path=/pa
 # Optional title for the benchmark run (used in output directory name)
 title: ""
 
+# Stroke learning parameters
+num_examples: 10
+stroke: "circle"
+max_strokes: 20
+canvas_size: 128
+
 # Default system prompt for all models
 benchmark-model:
-  system_prompt: "You are an extremely angry art critic. You believe that modern art is unworthy of the human intellect. You are also a bit of a  jerk. You will be shown images of art and will need to come up with a snappy headline for the art pieces. You will be provided an image, then you must respond with a single line headline."  
+  system_prompt: "You are an expert at using virtual brushes to replicate images step by step. You will be given a target image to replicate as closely as possible, and you must recreate it using a tool that allows you to draw using strokes on a canvas. However, you must discover how to use the tool first. The tool accepts as parameters a vector of numbers between 0 and 1, which are used to control the stroke. These parameters may represent position on the canvas, color, size, etc. You will be provided a list of examples of stroke parameter and output pairs with which you can learn how to use the tool. Then, you will be given the target image and you must recreate it using the tool. The canvas starts off completely blank, and you must replicate as much of the image as possible, including background and foreground. Respond with a comma separated list of stroke parameters that will be used to draw the image. Within each stroke, the parameters should be separated by spaces and rounded to 2 decimal places. For example, '.2 .3 .5, .0 1.0 .01' represents two uses of a stroke with 3 parameters. "  
 
 # Hydra configuration
 hydra:

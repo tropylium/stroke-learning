@@ -1,12 +1,20 @@
 import time
 
 import hydra
+import torch
 from dotenv import load_dotenv
 from omegaconf import DictConfig
 from PIL import Image
 
+from src.benchmark.examples import (
+    create_example_grid,
+    format_examples_as_text,
+    generate_examples,
+)
 from src.benchmark.logger import BenchmarkLogger
 from src.benchmark.models import get_model
+from src.benchmark.parser import parse_stroke_params, render_parsed_strokes
+from src.strokes.registry import get_stroke
 
 
 @hydra.main(version_base=None, config_path="config", config_name="benchmark")
@@ -27,9 +35,31 @@ def main(config: DictConfig) -> None:
     # Initialize logger
     logger = BenchmarkLogger(config, title=config.get("title", ""))
 
-    # Load the image
-    print(f"Loading image from: {config.image_path}")
-    image = Image.open(config.image_path)
+    # Determine device
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device: {device}")
+
+    # Load stroke class from config
+    stroke_name = config.stroke
+    print(f"Loading stroke: {stroke_name}")
+    stroke = get_stroke(stroke_name)
+
+    # Generate examples
+    num_examples = config.num_examples
+    canvas_size = config.canvas_size
+    print(f"Generating {num_examples} examples with canvas size {canvas_size}...")
+    examples = generate_examples(stroke, num_examples, canvas_size, device)
+
+    # Create example grid and format parameters as text
+    print("Creating example grid...")
+    example_grid = create_example_grid(examples, stroke, canvas_size)
+    example_params_text = format_examples_as_text(examples)
+
+    # Load target image
+    print(f"Loading target image from: {config.image_path}")
+    target_image = Image.open(config.image_path)
+    # Resize target to match canvas size
+    target_image = target_image.resize((canvas_size, canvas_size))
 
     # Get the selected model provider from the config
     provider_name = config["benchmark-model"].name
@@ -41,13 +71,33 @@ def main(config: DictConfig) -> None:
     # Log system message
     logger.add_system_message(config["benchmark-model"].system_prompt)
 
-    # Log user message with image
-    logger.add_user_message_with_image(image, image_index=0)
+    # Build user message with examples and target
+    param_dim = stroke.param_dim
+    max_strokes = config.max_strokes
+
+    prompt_text = f"Here are example stroke parameters and their rendered outputs. Each stroke has {param_dim} parameters:\n\n{example_params_text}\n\nThe rendered outputs are shown in the grid below, corresponding to the examples in left-to-right, top-to-bottom reading order."
+    target_text = f"Now, replicate this target image using the stroke tool. You may use up to {max_strokes} strokes. You may explain your reasoning for the stroke parameters you use, but make sure the stroke parameters are at the end of your response in a new line."
+
+    user_content = [
+        {"type": "text", "text": prompt_text},
+        {"type": "image", "image": example_grid, "name": "examples"},
+        {"type": "text", "text": target_text},
+        {"type": "image", "image": target_image, "name": "target"},
+    ]
+    logger.add_user_message_with_content(user_content)
+
+    # Prepare content for model query (without 'name' field)
+    model_content = [
+        {"type": "text", "text": prompt_text},
+        {"type": "image", "image": example_grid},
+        {"type": "text", "text": target_text},
+        {"type": "image", "image": target_image},
+    ]
 
     # Query the model and time it
     print("Querying model...")
     start_time = time.time()
-    response = model.query(image)
+    response = model.query(model_content)
     end_time = time.time()
 
     # Calculate and log response time
@@ -64,6 +114,37 @@ def main(config: DictConfig) -> None:
     print("="*80)
     print(response)
     print("="*80 + "\n")
+
+    # Parse the response
+    print("Parsing stroke parameters...")
+    parsed_params, parse_error = parse_stroke_params(response, stroke.param_dim)
+
+    if parsed_params is not None:
+        print(f"Successfully parsed {parsed_params.shape[0]} strokes")
+        logger.add_stat("num_strokes_generated", int(parsed_params.shape[0]))
+        logger.add_stat("parse_success", True)
+
+        # Save parsed parameters
+        params_path = logger.output_dir / "parsed_params.txt"
+        with open(params_path, "w") as f:
+            f.write(response)
+
+        # Render LLM's output
+        print("Rendering LLM output...")
+        try:
+            llm_output = render_parsed_strokes(
+                parsed_params, stroke, canvas_size, device
+            )
+            logger.save_image(llm_output, "llm_output")
+            print("LLM output rendered successfully")
+        except Exception as e:
+            print(f"Error rendering LLM output: {e}")
+            logger.add_stat("render_error", str(e))
+    else:
+        print(f"Failed to parse response: {parse_error}")
+        logger.add_stat("num_strokes_generated", 0)
+        logger.add_stat("parse_success", False)
+        logger.add_stat("parse_error", parse_error)
 
     # Finalize logging
     logger.finalize()

@@ -22,28 +22,33 @@ class AnthropicModel(BaseModel):
             raise ValueError("ANTHROPIC_API_KEY environment variable not set")
         self.client = anthropic.Anthropic(api_key=api_key)
     
-    def query(self, image: Image.Image) -> str:
+    def query(self, content: list[dict]) -> str:
         """
-        Send an image to the Anthropic API with the configured system prompt.
+        Send mixed content to the Anthropic API with the configured system prompt.
         
         Args:
-            image: PIL Image to analyze
+            content: List of content items with "type" and data
             
         Returns:
             The model's response as a string
         """
-        # Convert image to Anthropic's format
-        image_data = {
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/png",
-                "data": encode_image_base64(image),
-            },
-        }
-        
-        # Prepare the message
-        message_content = [image_data]
+        # Convert content to Anthropic format
+        message_content = []
+        for item in content:
+            if item["type"] == "text":
+                message_content.append({
+                    "type": "text",
+                    "text": item["text"]
+                })
+            elif item["type"] == "image":
+                message_content.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": encode_image_base64(item["image"]),
+                    },
+                })
         
         # Prepare API call parameters
         api_params = {
