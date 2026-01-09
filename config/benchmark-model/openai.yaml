@@ -1,4 +1,4 @@
 name: "openai"
 model: "gpt-5"
 reasoning_effort: "medium"
-max_completion_tokens: 100000
+max_completion_tokens: 10000
