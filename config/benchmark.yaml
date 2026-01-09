@@ -16,6 +16,7 @@ num_examples: 10
 stroke: "circle"
 max_strokes: 20
 canvas_size: 128
+criterion: "mse"  # Evaluation metric for comparing target and rendered images
 
 # Default system prompt for all models
 benchmark-model:

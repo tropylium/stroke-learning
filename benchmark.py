@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from omegaconf import DictConfig
 from PIL import Image
 
+from src.benchmark.criterion import compute_mse, crop_to_square
 from src.benchmark.examples import (
     create_example_grid,
     format_examples_as_text,
@@ -58,8 +59,22 @@ def main(config: DictConfig) -> None:
     # Load target image
     print(f"Loading target image from: {config.image_path}")
     target_image = Image.open(config.image_path)
+
+    # Crop to square first (ensures graceful resizing)
+    print("Cropping target image to square...")
+    target_image = crop_to_square(target_image)
+
     # Resize target to match canvas size
-    target_image = target_image.resize((canvas_size, canvas_size))
+    target_image = target_image.resize(
+        (canvas_size, canvas_size), Image.Resampling.LANCZOS
+    )
+
+    # Compute baseline MSE (target vs blank canvas)
+    print("Computing baseline MSE (target vs blank canvas)...")
+    blank_canvas = Image.new("RGB", (canvas_size, canvas_size), color="white")
+    mse_baseline = compute_mse(target_image, blank_canvas)
+    logger.add_stat("mse_baseline", float(mse_baseline))
+    print(f"Baseline MSE: {mse_baseline:.6f}")
 
     # Get the selected model provider from the config
     provider_name = config["benchmark-model"].name
@@ -137,6 +152,24 @@ def main(config: DictConfig) -> None:
             )
             logger.save_image(llm_output, "llm_output")
             print("LLM output rendered successfully")
+
+            # Compute MSE between target and rendered output
+            print("Computing MSE...")
+            mse = compute_mse(target_image, llm_output)
+            logger.add_stat("mse", float(mse))
+
+            # Compute improvement over baseline
+            improvement = mse_baseline - mse
+            improvement_pct = (
+                (improvement / mse_baseline) * 100 if mse_baseline > 0 else 0
+            )
+            logger.add_stat("mse_improvement", float(improvement))
+            logger.add_stat("mse_improvement_percent", float(improvement_pct))
+
+            print(f"MSE: {mse:.6f}")
+            print(f"Baseline MSE: {mse_baseline:.6f}")
+            print(f"Improvement: {improvement:.6f} ({improvement_pct:.2f}%)")
+
         except Exception as e:
             print(f"Error rendering LLM output: {e}")
             logger.add_stat("render_error", str(e))
