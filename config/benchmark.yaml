@@ -5,8 +5,11 @@ defaults:
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
 
-# Path to the image to analyze
-image_path: null  # Must be provided via CLI: python benchmark.py image_path=/path/to/image.png
+# Path(s) to the image(s) to analyze
+# Single image: image_path=/path/to/image.png
+# Multiple images: image_paths=[/path/to/img1.png,/path/to/img2.png]
+image_path: null
+image_paths: null
 
 # Optional title for the benchmark run (used in output directory name)
 title: ""
