@@ -15,8 +15,10 @@ class Circle(Stroke):
     def param_dim(self) -> int:
         return 6 # 2 (position) + 1 (radius) + 3 (color)
 
-    def generate_params(self, batch_size: int) -> torch.Tensor:
-        result = torch.rand(batch_size, self.param_dim)
+    def generate_params(
+        self, batch_size: int, rng: torch.Generator = None
+    ) -> torch.Tensor:
+        result = torch.rand(batch_size, self.param_dim, generator=rng)
         radii = result[:, 2:3]
         # make small circles more likely
         # make zero size circles impossible

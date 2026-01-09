@@ -20,10 +20,13 @@ class Stroke(ABC):
         pass
 
     @abstractmethod
-    def generate_params(self, batch_size: int) -> torch.Tensor:
+    def generate_params(
+        self, batch_size: int, rng: torch.Generator = None
+    ) -> torch.Tensor:
         """
         Generate random parameters according to a suitable distribution for this stroke, such that every variation of the stroke is reflected given a sufficient (but reasonably small) number of samples.
         The parameters should have shape (batch_size, param_dim).
+        The generator is used to ensure reproducibility of the random number generation.
         """
         pass
 

@@ -20,8 +20,10 @@ class Rectangle(Stroke):
     def param_dim(self) -> int:
         return 7  # 2 (position) + 2 (size) + 3 (color)
 
-    def generate_params(self, batch_size: int) -> torch.Tensor:
-        result = torch.rand(batch_size, self.param_dim)
+    def generate_params(
+        self, batch_size: int, rng: torch.Generator = None
+    ) -> torch.Tensor:
+        result = torch.rand(batch_size, self.param_dim, generator=rng)
         size = result[:, 2:4]
         # make small rectangles more likely
         # make zero size rectangles impossible

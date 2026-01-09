@@ -7,42 +7,53 @@ from PIL import Image, ImageDraw, ImageFont
 from src.strokes.stroke import Stroke
 
 
-def generate_examples(stroke: Stroke, num_examples: int, canvas_size: int, device: str = "cpu"):
+def generate_examples(
+    stroke: Stroke,
+    num_examples: int,
+    canvas_size: int,
+    device: str = "cpu",
+    seed: int = 0,
+):
     """
     Generate random stroke examples with parameters and rendered outputs.
-    
+
     Args:
         stroke: Stroke instance to generate examples for
         num_examples: Number of examples to generate
         canvas_size: Size of the canvas (height and width)
         device: Device to use for torch operations
-        
+        seed: Random seed for reproducible parameter generation
+
     Returns:
         List of (params_tensor, rendered_image_pil) tuples
     """
     # Set default device
     torch.set_default_device(device)
-    
+
+    # Create RNG for reproducible parameter generation
+    rng = torch.Generator(device=device)
+    rng.manual_seed(seed)
+
     # Generate random parameters
-    params = stroke.generate_params(num_examples)
-    
+    params = stroke.generate_params(num_examples, rng=rng)
+
     # Draw all examples at once
     rendered = stroke.draw(params, canvas_size, debug=False)
-    
+
     # Convert to PIL images
     examples = []
     for i in range(num_examples):
         # Get single example params and image
         param = params[i]
         img_tensor = rendered[i]  # shape: (3, H, W)
-        
+
         # Convert to numpy and PIL
         img_np = img_tensor.cpu().numpy().transpose(1, 2, 0)  # (H, W, 3)
         img_np = (img_np * 255).astype(np.uint8)
         img_pil = Image.fromarray(img_np)
-        
+
         examples.append((param, img_pil))
-    
+
     return examples
 
 
@@ -121,4 +132,3 @@ def create_example_grid(examples: list, stroke: Stroke, canvas_size: int) -> Ima
         grid.paste(img, (x_pos, y_pos))
     
     return grid
-

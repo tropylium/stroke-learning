@@ -17,6 +17,7 @@ stroke: "circle"
 max_strokes: 20
 canvas_size: 128
 criterion: "mse"  # Evaluation metric for comparing target and rendered images
+seed: 0  # Random seed for reproducible stroke parameter generation
 
 # Default system prompt for all models
 benchmark-model:

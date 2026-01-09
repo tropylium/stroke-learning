@@ -48,8 +48,11 @@ def main(config: DictConfig) -> None:
     # Generate examples
     num_examples = config.num_examples
     canvas_size = config.canvas_size
-    print(f"Generating {num_examples} examples with canvas size {canvas_size}...")
-    examples = generate_examples(stroke, num_examples, canvas_size, device)
+    seed = config.get("seed", 0)
+    print(
+        f"Generating {num_examples} examples with canvas size {canvas_size} (seed={seed})..."
+    )
+    examples = generate_examples(stroke, num_examples, canvas_size, device, seed=seed)
 
     # Create example grid and format parameters as text
     print("Creating example grid...")
@@ -59,6 +62,19 @@ def main(config: DictConfig) -> None:
     # Load target image
     print(f"Loading target image from: {config.image_path}")
     target_image = Image.open(config.image_path)
+
+    # Strip alpha channel if present (convert RGBA to RGB)
+    if target_image.mode == "RGBA":
+        print("Converting RGBA to RGB...")
+        # Create a black background (same as blank canvas)
+        background = Image.new("RGB", target_image.size, (0, 0, 0))
+        # Paste the image using alpha channel as mask
+        background.paste(target_image, mask=target_image.split()[3])
+        target_image = background
+    elif target_image.mode != "RGB":
+        # Convert any other mode to RGB
+        print(f"Converting {target_image.mode} to RGB...")
+        target_image = target_image.convert("RGB")
 
     # Crop to square first (ensures graceful resizing)
     print("Cropping target image to square...")
