@@ -1,0 +1,19 @@
+# Benchmark configuration
+defaults:
+  - benchmark-model: "openai"
+  - _self_
+  - override hydra/hydra_logging: disabled  
+  - override hydra/job_logging: disabled
+
+# Path to the image to analyze
+image_path: null  # Must be provided via CLI: python benchmark.py image_path=/path/to/image.png  
+
+# Hydra configuration
+hydra:
+  # Disable Hydra's automatic output directory creation
+  # We manage output directories manually in main.py to avoid race conditions
+  output_subdir: null  # Don't create .hydra subdirectory
+  run:
+    dir: .  # Run in current directory instead of creating hydra output dirs
+  job:
+    chdir: false  # Don't change working directory
