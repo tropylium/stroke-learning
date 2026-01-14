@@ -1,8 +1,5 @@
 """Parse LLM responses and render stroke outputs."""
 
-import re
-
-import numpy as np
 import torch
 from PIL import Image
 
@@ -102,40 +99,32 @@ def render_parsed_strokes(
 ) -> Image.Image:
     """
     Render strokes from parsed parameters onto a canvas.
-    
+
     Args:
         params: Parsed parameters with shape (num_strokes, param_dim)
         stroke: Stroke instance to use for rendering
         canvas_size: Size of the canvas (height and width)
-        device: Device to use for torch operations
-        
+        device: Device to use for torch operations (unused, kept for backward compatibility)
+
     Returns:
         PIL Image of the rendered result
     """
-    torch.set_default_device(device)
-    
     num_strokes = params.shape[0]
-    
-    # Initialize blank canvas
-    canvas = torch.zeros(1, 3, canvas_size, canvas_size, device=device)
-    
-    # Render each stroke and composite
-    for i in range(num_strokes):
-        # Get single stroke params (need to add batch dimension)
-        stroke_params = params[i:i+1]  # shape: (1, param_dim)
-        
-        # Render this stroke
-        stroke_img = stroke.draw(stroke_params, canvas_size, debug=False)  # (1, 3, H, W)
-        
-        # Create mask where stroke has any non-zero values
-        # Shape: (1, 1, H, W) - True where any channel is non-zero
-        mask = (stroke_img.sum(dim=1, keepdim=True) > 0)
-        
-        # Overwrite canvas where stroke is non-zero (paint over)
-        canvas = torch.where(mask, stroke_img, canvas)
-    
-    # Convert to PIL
-    canvas_np = canvas[0].cpu().numpy().transpose(1, 2, 0)  # (H, W, 3)
-    canvas_np = (canvas_np * 255).astype(np.uint8)
-    return Image.fromarray(canvas_np)
 
+    # Create blank PIL canvas
+    canvas = Image.new("RGB", (canvas_size, canvas_size), color=(0, 0, 0))
+
+    # Render and composite each stroke
+    for i in range(num_strokes):
+        stroke_params = params[i : i + 1]
+        stroke_images = stroke.draw(stroke_params, canvas_size, debug=False)
+        stroke_img = stroke_images[0]  # Get single image from list
+
+        # Composite: paste stroke where it's not black (non-zero)
+        # Create mask from stroke image (non-black pixels)
+        # Convert to grayscale and create binary mask
+        gray = stroke_img.convert("L")
+        mask = gray.point(lambda x: 255 if x > 0 else 0, mode="1")
+        canvas.paste(stroke_img, (0, 0), mask)
+
+    return canvas

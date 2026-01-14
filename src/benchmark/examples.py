@@ -2,7 +2,7 @@
 
 import numpy as np
 import torch
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 from src.strokes.stroke import Stroke
 
@@ -40,18 +40,11 @@ def generate_examples(
     # Draw all examples at once
     rendered = stroke.draw(params, canvas_size, debug=False)
 
-    # Convert to PIL images
+    # Build examples list (rendered already contains PIL images)
     examples = []
     for i in range(num_examples):
-        # Get single example params and image
         param = params[i]
-        img_tensor = rendered[i]  # shape: (3, H, W)
-
-        # Convert to numpy and PIL
-        img_np = img_tensor.cpu().numpy().transpose(1, 2, 0)  # (H, W, 3)
-        img_np = (img_np * 255).astype(np.uint8)
-        img_pil = Image.fromarray(img_np)
-
+        img_pil = rendered[i]  # Already a PIL Image
         examples.append((param, img_pil))
 
     return examples

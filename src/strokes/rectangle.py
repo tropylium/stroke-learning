@@ -1,7 +1,17 @@
+import io
+
+import drawsvg
 import torch
+from PIL import Image
 
 from .stroke import Stroke
-from .utils import anti_alias, draw_debug_points, format_float_list
+from .utils import format_float_list
+
+
+def drawsvg_to_pil(drawing: drawsvg.Drawing) -> Image.Image:
+    buff = io.BytesIO()
+    drawing.save_png(buff)
+    return Image.open(buff)
 
 
 class Rectangle(Stroke):
@@ -32,47 +42,31 @@ class Rectangle(Stroke):
 
     def draw(
         self, params: torch.Tensor, canvas_size: int, debug: bool = False
-    ) -> torch.Tensor:
-        batch_size = params.shape[0]
-        center = params[:, :2]  # shape: (batch_size, 2)
-        width = params[:, 2:3]  # shape: (batch_size, 1)
-        height = params[:, 3:4]  # shape: (batch_size, 1)
-        color = params[:, 4:7]  # shape: (batch_size, 3)
+    ) -> list[Image.Image]:
+        images = []
+        for param in params:
+            center = param[:2]
+            width = param[2]
+            height = param[3]
+            color = param[4:]
 
-        # Create coordinate grid (avoid flattening for better memory efficiency)
-        y, x = torch.meshgrid(
-            torch.linspace(0, 1, canvas_size, device=params.device),
-            torch.linspace(0, 1, canvas_size, device=params.device),
-            indexing="ij",
-        )
-        # Shape: (1, canvas_size, canvas_size) for broadcasting
-        x = x.unsqueeze(0)
-        y = y.unsqueeze(0)
+            # Convert center-based to top-left corner
+            x = canvas_size * (center[0] - width / 2)
+            y = canvas_size * (center[1] - height / 2)
 
-        # Compute distance from center for each pixel
-        # Broadcasting: (batch, 1, 1) with (1, H, W) -> (batch, H, W)
-        mask = (torch.abs(x - center[:, 0:1, None]) <= width[:, :, None] / 2) & (
-            torch.abs(y - center[:, 1:2, None]) <= height[:, :, None] / 2
-        )  # shape: (batch, H, W)
-
-        # Broadcast color (batch, 3, 1, 1) with mask (batch, 1, H, W)
-        canvas = color[:, :, None, None] * mask[:, None, :, :]
-
-        if debug:
-            # draw center point and corners
-            draw_debug_points(canvas, center)
-
-            half_width = torch.cat([width, torch.zeros_like(width)], dim=1) / 2
-            half_height = torch.cat([torch.zeros_like(height), height], dim=1) / 2
-            draw_debug_points(canvas, center + half_width)
-            draw_debug_points(canvas, center - half_width)
-            draw_debug_points(canvas, center + half_height)
-            draw_debug_points(canvas, center - half_height)
-
-        # Apply anti-aliasing
-        canvas = anti_alias(canvas)
-
-        return canvas
+            d = drawsvg.Drawing(canvas_size, canvas_size)
+            rect = drawsvg.Rectangle(
+                x=x,
+                y=y,
+                width=canvas_size * width,
+                height=canvas_size * height,
+                fill=f"rgb({int(256*color[0])}, {int(256*color[1])}, {int(256*color[2])})",
+                fill_opacity=1,
+            )
+            d.append(rect)
+            image = drawsvg_to_pil(d)
+            images.append(image)  # type: ignore
+        return images
 
     def params_to_str(self, params: torch.Tensor) -> list[str]:
         result = []

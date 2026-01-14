@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 
 import torch
+from PIL import Image
 
 
 class Stroke(ABC):
@@ -33,11 +34,9 @@ class Stroke(ABC):
     @abstractmethod
     def draw(
         self, params: torch.Tensor, canvas_size: int, debug: bool = False
-    ) -> torch.Tensor:
+    ) -> list[Image.Image]:
         """
         Draw a batch of strokes and return the result. The `params` should have shape (batch_size, param_dim). The output should have shape (batch_size, channels, height, width). If `debug` is True, draw representative debug points on the canvas.
-
-        If you heavily use torch operations in this function, it is recommended to annotate this function with torch.compile.
         """
         pass
 
