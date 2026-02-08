@@ -4,11 +4,11 @@ from typing import override
 import drawsvg
 import torch
 
-from .stroke import Stroke, StrokeGenerator
+from .stroke import StrokeGenerator, StrokeParams
 
 
 @dataclass
-class CircleStroke(Stroke):
+class CircleParams(StrokeParams):
     center_x: float
     center_y: float
     radius: float
@@ -38,6 +38,16 @@ class CircleStroke(Stroke):
     def to_tensor(self) -> torch.Tensor:
         return torch.tensor([self.center_x, self.center_y, self.radius, *self.color])
 
+    @override
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> "CircleParams":
+        return CircleParams(
+            tensor[0].item(),
+            tensor[1].item(),
+            tensor[2].item(),
+            tuple(tensor[3:6].tolist()),
+        )
+
     def __str__(self) -> str:
         """Format stroke with rounded floats and line breaks."""
         return (
@@ -50,7 +60,7 @@ class CircleStroke(Stroke):
 
 
 @dataclass
-class CircleGenerator(StrokeGenerator[CircleStroke]):
+class CircleGenerator(StrokeGenerator[CircleParams]):
 
     def __init__(self):
         pass
@@ -58,14 +68,14 @@ class CircleGenerator(StrokeGenerator[CircleStroke]):
     @override
     def generate(
         self, N: int, rng: torch.Generator | None = None
-    ) -> list[CircleStroke]:
+    ) -> list[CircleParams]:
         result = torch.rand(N, 6, generator=rng)
         radii = result[:, 2:3]
         # make small circles more likely
         # make zero size circles impossible
         radii = 0.01 + 0.99 * torch.exp(5 * radii) / torch.exp(torch.tensor(5))
         return [
-            CircleStroke(
+            CircleParams(
                 result[i, 0].item(),
                 result[i, 1].item(),
                 radii[i].item(),

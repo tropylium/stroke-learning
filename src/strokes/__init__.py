@@ -1,14 +1,14 @@
-from .circle import CircleGenerator, CircleStroke
-from .rectangle import RectangleGenerator, RectangleStroke
-from .stroke import Stroke, StrokeGenerator
+from .circle import CircleGenerator, CircleParams
+from .rectangle import RectangleGenerator, RectangleParams
+from .stroke import StrokeGenerator, StrokeParams
 from .utils import drawsvg_to_pil
 
 __all__ = [
     "CircleGenerator",
-    "CircleStroke",
+    "CircleParams",
     "RectangleGenerator",
-    "RectangleStroke",
-    "Stroke",
+    "RectangleParams",
+    "StrokeParams",
     "StrokeGenerator",
     "drawsvg_to_pil",
 ]

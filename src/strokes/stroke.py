@@ -5,10 +5,10 @@ import drawsvg
 import torch
 
 # Define a type variable bound to Stroke
-TStroke = TypeVar("TStroke", bound="Stroke")
+TStrokeParams = TypeVar("TStrokeParams", bound="StrokeParams")
 
 
-class Stroke(ABC):
+class StrokeParams(ABC):
     """
     Base class for all strokes. A stroke represents a single drawing primitive
     with specific parameters (position, size, color, etc.).
@@ -48,8 +48,22 @@ class Stroke(ABC):
         """
         pass
 
+    @classmethod
+    @abstractmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> "StrokeParams":
+        """
+        Create a stroke instance from a parameter tensor.
 
-class StrokeGenerator(ABC, Generic[TStroke]):
+        Args:
+            tensor: Tensor of shape (param_dim,) containing stroke parameters
+
+        Returns:
+            Stroke instance
+        """
+        pass
+
+
+class StrokeGenerator(ABC, Generic[TStrokeParams]):
     """
     Base generator class for creating random stroke instances.
 
@@ -58,7 +72,9 @@ class StrokeGenerator(ABC, Generic[TStroke]):
     """
 
     @abstractmethod
-    def generate(self, N: int, rng: torch.Generator | None = None) -> list[TStroke]:
+    def generate(
+        self, N: int, rng: torch.Generator | None = None
+    ) -> list[TStrokeParams]:
         """
         Generate N random stroke instances according to a suitable distribution.
 

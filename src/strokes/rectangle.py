@@ -4,11 +4,11 @@ from typing import override
 import drawsvg
 import torch
 
-from .stroke import Stroke, StrokeGenerator
+from .stroke import StrokeGenerator, StrokeParams
 
 
 @dataclass
-class RectangleStroke(Stroke):
+class RectangleParams(StrokeParams):
     """
     A rectangle stroke with center position, size (width and height), and color.
     """
@@ -51,10 +51,21 @@ class RectangleStroke(Stroke):
             [self.center_x, self.center_y, self.width, self.height, *self.color]
         )
 
+    @override
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> "RectangleParams":
+        return RectangleParams(
+            tensor[0].item(),
+            tensor[1].item(),
+            tensor[2].item(),
+            tensor[3].item(),
+            tuple(tensor[4:7].tolist()),
+        )
+
     def __str__(self) -> str:
         """Format stroke with rounded floats and line breaks."""
         return (
-            f"RectangleStroke(\n"
+            f"RectangleParams(\n"
             f"  center=({self.center_x:.2f}, {self.center_y:.2f}),\n"
             f"  size=({self.width:.2f}, {self.height:.2f}),\n"
             f"  color=({self.color[0]:.2f}, {self.color[1]:.2f}, {self.color[2]:.2f})\n"
@@ -63,8 +74,8 @@ class RectangleStroke(Stroke):
 
 
 @dataclass
-class RectangleGenerator(StrokeGenerator[RectangleStroke]):
-    """Generator that specifically produces RectangleStroke instances."""
+class RectangleGenerator(StrokeGenerator[RectangleParams]):
+    """Generator that specifically produces RectangleParams instances."""
 
     def __init__(self):
         pass
@@ -72,7 +83,7 @@ class RectangleGenerator(StrokeGenerator[RectangleStroke]):
     @override
     def generate(
         self, N: int, rng: torch.Generator | None = None
-    ) -> list[RectangleStroke]:
+    ) -> list[RectangleParams]:
         result = torch.rand(N, 7, generator=rng)
         size = result[:, 2:4]
         # make small rectangles more likely
@@ -80,7 +91,7 @@ class RectangleGenerator(StrokeGenerator[RectangleStroke]):
         size = 0.01 + 0.99 * torch.exp(4 * size) / torch.exp(torch.tensor(4))
 
         return [
-            RectangleStroke(
+            RectangleParams(
                 result[i, 0].item(),
                 result[i, 1].item(),
                 size[i, 0].item(),

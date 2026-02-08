@@ -1,17 +1,25 @@
+from typing import NamedTuple, Type
+
 """Registry for dynamic stroke generator loading."""
 
-from .circle import CircleGenerator
-from .rectangle import RectangleGenerator
-from .stroke import StrokeGenerator
+from .circle import CircleGenerator, CircleParams
+from .rectangle import RectangleGenerator, RectangleParams
+from .stroke import StrokeGenerator, StrokeParams
+
+
+class StrokeRegistry(NamedTuple):
+    Generator: Type[StrokeGenerator]
+    Params: Type[StrokeParams]
+
 
 # Registry mapping stroke names to their generator classes
-GENERATOR_REGISTRY = {
-    "circle": CircleGenerator,
-    "rectangle": RectangleGenerator,
+REGISTRY = {
+    "circle": StrokeRegistry(CircleGenerator, CircleParams),
+    "rectangle": StrokeRegistry(RectangleGenerator, RectangleParams),
 }
 
 
-def get_generator(stroke_name: str) -> StrokeGenerator:
+def get_stroke(stroke_name: str) -> StrokeRegistry:
     """
     Factory function to create a stroke generator instance based on name.
     
@@ -24,16 +32,14 @@ def get_generator(stroke_name: str) -> StrokeGenerator:
     Raises:
         ValueError: If stroke_name is not recognized
     """
-    if stroke_name not in GENERATOR_REGISTRY:
-        available = ", ".join(GENERATOR_REGISTRY.keys())
+    if stroke_name not in REGISTRY:
+        available = ", ".join(REGISTRY.keys())
         raise ValueError(
             f"Unknown stroke type: {stroke_name}. "
             f"Available strokes: {available}"
         )
-    
-    generator_class = GENERATOR_REGISTRY[stroke_name]
-    return generator_class()
+
+    return REGISTRY[stroke_name]
 
 
-__all__ = ["get_generator"]
-
+__all__ = ["get_stroke"]
