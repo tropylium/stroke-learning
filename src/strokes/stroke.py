@@ -1,49 +1,72 @@
 from abc import ABC, abstractmethod
+from typing import Generic, TypeVar
 
+import drawsvg
 import torch
-from PIL import Image
+
+# Define a type variable bound to Stroke
+TStroke = TypeVar("TStroke", bound="Stroke")
 
 
 class Stroke(ABC):
     """
-    Base class for all strokes. A stroke is, most abstractly, any function with input being [0,1]^n and output being pixels on a 2D canvas.
+    Base class for all strokes. A stroke represents a single drawing primitive
+    with specific parameters (position, size, color, etc.).
     """
-    @abstractmethod
-    def __init__(self):
-        pass
 
-    @property
+    @classmethod
     @abstractmethod
-    def param_dim(self) -> int:
+    def param_dim(cls) -> int:
         """
         The dimension of the parameter space of the stroke (i.e. the number of parameters required to describe a stroke).
         """
         pass
 
     @abstractmethod
-    def generate_params(
-        self, batch_size: int, rng: torch.Generator = None
-    ) -> torch.Tensor:
-        """
-        Generate random parameters according to a suitable distribution for this stroke, such that every variation of the stroke is reflected given a sufficient (but reasonably small) number of samples.
-        The parameters should have shape (batch_size, param_dim).
-        The generator is used to ensure reproducibility of the random number generation.
-        """
-        pass
-
-    @abstractmethod
     def draw(
-        self, params: torch.Tensor, canvas_size: int, debug: bool = False
-    ) -> list[Image.Image]:
+        self, d: drawsvg.Drawing, rng: torch.Generator | None = None
+    ) -> drawsvg.Drawing:
         """
-        Draw a batch of strokes and return the result. The `params` should have shape (batch_size, param_dim). The output should have shape (batch_size, channels, height, width). If `debug` is True, draw representative debug points on the canvas.
+        Draw this stroke onto a drawsvg.Drawing object.
+
+        Args:
+            d: Drawing object to draw onto
+            rng: Optional random number generator (unused in most cases)
+
+        Returns:
+            The modified Drawing object
         """
         pass
 
     @abstractmethod
-    def params_to_str(self, params: torch.Tensor) -> str:
+    def to_tensor(self) -> torch.Tensor:
         """
-        Return a string representation of the parameters.
-        The parameters should have shape (batch_size, param_dim).
+        Convert the stroke parameters to a tensor.
+
+        Returns:
+            Tensor of shape (param_dim,) containing the stroke parameters
+        """
+        pass
+
+
+class StrokeGenerator(ABC, Generic[TStroke]):
+    """
+    Base generator class for creating random stroke instances.
+
+    This class is parameterized by the specific stroke type it generates,
+    e.g., StrokeGenerator[CircleStroke] generates CircleStroke instances.
+    """
+
+    @abstractmethod
+    def generate(self, N: int, rng: torch.Generator | None = None) -> list[TStroke]:
+        """
+        Generate N random stroke instances according to a suitable distribution.
+
+        Args:
+            N: Number of strokes to generate
+            rng: Optional random number generator for reproducibility
+
+        Returns:
+            List of stroke instances of type TStroke
         """
         pass

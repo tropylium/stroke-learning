@@ -1,90 +1,91 @@
-import io
+from dataclasses import dataclass
+from typing import override
 
 import drawsvg
 import torch
-from PIL import Image
 
-from .stroke import Stroke
-from .utils import format_float_list
+from .stroke import Stroke, StrokeGenerator
 
 
-def drawsvg_to_pil(drawing: drawsvg.Drawing) -> Image.Image:
-    buff = io.BytesIO()
-    drawing.save_png(buff)
-    return Image.open(buff)
-
-
-class Rectangle(Stroke):
+@dataclass
+class RectangleStroke(Stroke):
     """
-    Draws a rectangle with position, size (width and height), and color.
-
-    The position is the center of the rectangle.
-    The size is the width and height of the rectangle.
-    The color is the color of the rectangle (RGB values).
+    A rectangle stroke with center position, size (width and height), and color.
     """
 
-    def __init__(self):
-        super().__init__()
+    center_x: float
+    center_y: float
+    width: float
+    height: float
+    color: tuple[float, float, float]
 
-    @property
-    def param_dim(self) -> int:
+    @override
+    @classmethod
+    def param_dim(cls) -> int:
         return 7  # 2 (position) + 2 (size) + 3 (color)
 
-    def generate_params(
-        self, batch_size: int, rng: torch.Generator = None
-    ) -> torch.Tensor:
-        result = torch.rand(batch_size, self.param_dim, generator=rng)
+    @override
+    def draw(
+        self, d: drawsvg.Drawing, rng: torch.Generator | None = None
+    ) -> drawsvg.Drawing:
+        canvas_size = d.width  # assumes height is the same
+
+        # Convert center-based to top-left corner
+        x = canvas_size * (self.center_x - self.width / 2)
+        y = canvas_size * (self.center_y - self.height / 2)
+
+        rect = drawsvg.Rectangle(
+            x=x,
+            y=y,
+            width=canvas_size * self.width,
+            height=canvas_size * self.height,
+            fill=f"rgb({int(256*self.color[0])}, {int(256*self.color[1])}, {int(256*self.color[2])})",
+            fill_opacity=1,
+        )
+        d.append(rect)
+        return d
+
+    @override
+    def to_tensor(self) -> torch.Tensor:
+        return torch.tensor(
+            [self.center_x, self.center_y, self.width, self.height, *self.color]
+        )
+
+    def __str__(self) -> str:
+        """Format stroke with rounded floats and line breaks."""
+        return (
+            f"RectangleStroke(\n"
+            f"  center=({self.center_x:.2f}, {self.center_y:.2f}),\n"
+            f"  size=({self.width:.2f}, {self.height:.2f}),\n"
+            f"  color=({self.color[0]:.2f}, {self.color[1]:.2f}, {self.color[2]:.2f})\n"
+            f")"
+        )
+
+
+@dataclass
+class RectangleGenerator(StrokeGenerator[RectangleStroke]):
+    """Generator that specifically produces RectangleStroke instances."""
+
+    def __init__(self):
+        pass
+
+    @override
+    def generate(
+        self, N: int, rng: torch.Generator | None = None
+    ) -> list[RectangleStroke]:
+        result = torch.rand(N, 7, generator=rng)
         size = result[:, 2:4]
         # make small rectangles more likely
         # make zero size rectangles impossible
-        result[:, 2:4] = 0.01 + 0.99 * torch.exp(4 * size) / torch.exp(torch.tensor(4))
-        return result
+        size = 0.01 + 0.99 * torch.exp(4 * size) / torch.exp(torch.tensor(4))
 
-    def draw(
-        self, params: torch.Tensor, canvas_size: int, debug: bool = False
-    ) -> list[Image.Image]:
-        images = []
-        for param in params:
-            center = param[:2]
-            width = param[2]
-            height = param[3]
-            color = param[4:]
-
-            # Convert center-based to top-left corner
-            x = canvas_size * (center[0] - width / 2)
-            y = canvas_size * (center[1] - height / 2)
-
-            d = drawsvg.Drawing(canvas_size, canvas_size)
-            rect = drawsvg.Rectangle(
-                x=x,
-                y=y,
-                width=canvas_size * width,
-                height=canvas_size * height,
-                fill=f"rgb({int(256*color[0])}, {int(256*color[1])}, {int(256*color[2])})",
-                fill_opacity=1,
+        return [
+            RectangleStroke(
+                result[i, 0].item(),
+                result[i, 1].item(),
+                size[i, 0].item(),
+                size[i, 1].item(),
+                tuple(result[i, 4:7].tolist()),
             )
-            d.append(rect)
-            image = drawsvg_to_pil(d)
-            images.append(image)  # type: ignore
-        return images
-
-    def params_to_str(self, params: torch.Tensor) -> list[str]:
-        result = []
-        for i in range(params.shape[0]):
-            center = format_float_list(params[i, :2])
-            width = format_float_list(params[i, 2:3])
-            height = format_float_list(params[i, 3:4])
-            color = format_float_list(params[i, 4:7])
-            result.append(
-                "\n".join(
-                    [
-                        f"Rectangle(",
-                        f"    center={center},",
-                        f"    width={width},",
-                        f"    height={height},",
-                        f"    color={color}",
-                        f")",
-                    ]
-                )
-            )
-        return result
+            for i in range(N)
+        ]

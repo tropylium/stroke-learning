@@ -1,39 +1,39 @@
-"""Registry for dynamic stroke loading."""
+"""Registry for dynamic stroke generator loading."""
 
-from .circle import Circle
-from .rectangle import Rectangle
-from .stroke import Stroke
+from .circle import CircleGenerator
+from .rectangle import RectangleGenerator
+from .stroke import StrokeGenerator
 
-# Registry mapping stroke names to their classes
-STROKE_REGISTRY = {
-    "circle": Circle,
-    "rectangle": Rectangle,
+# Registry mapping stroke names to their generator classes
+GENERATOR_REGISTRY = {
+    "circle": CircleGenerator,
+    "rectangle": RectangleGenerator,
 }
 
 
-def get_stroke(stroke_name: str) -> Stroke:
+def get_generator(stroke_name: str) -> StrokeGenerator:
     """
-    Factory function to create a stroke instance based on name.
+    Factory function to create a stroke generator instance based on name.
     
     Args:
         stroke_name: Name of the stroke (e.g., "circle", "rectangle")
         
     Returns:
-        Instantiated stroke object
+        Instantiated stroke generator object
         
     Raises:
         ValueError: If stroke_name is not recognized
     """
-    if stroke_name not in STROKE_REGISTRY:
-        available = ", ".join(STROKE_REGISTRY.keys())
+    if stroke_name not in GENERATOR_REGISTRY:
+        available = ", ".join(GENERATOR_REGISTRY.keys())
         raise ValueError(
             f"Unknown stroke type: {stroke_name}. "
             f"Available strokes: {available}"
         )
     
-    stroke_class = STROKE_REGISTRY[stroke_name]
-    return stroke_class()
+    generator_class = GENERATOR_REGISTRY[stroke_name]
+    return generator_class()
 
 
-__all__ = ["get_stroke"]
+__all__ = ["get_generator"]
 
