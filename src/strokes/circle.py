@@ -1,76 +1,85 @@
-import io
+from dataclasses import dataclass
+from typing import override
 
 import drawsvg
 import torch
-from PIL import Image
 
-from .stroke import Stroke
-from .utils import anti_alias, draw_debug_points, format_float_list
+from .stroke import StrokeGenerator, StrokeParams
 
 
-def drawsvg_to_pil(drawing: drawsvg.Drawing) -> Image.Image:
-    buff = io.BytesIO()
-    drawing.save_png(buff)
-    return Image.open(buff)
+@dataclass
+class CircleParams(StrokeParams):
+    center_x: float
+    center_y: float
+    radius: float
+    color: tuple[float, float, float]
+
+    @override
+    @classmethod
+    def param_dim(cls) -> int:
+        return 6
+
+    @override
+    def draw(
+        self, d: drawsvg.Drawing, rng: torch.Generator | None = None
+    ) -> drawsvg.Drawing:
+        canvas_size = d.width  # assumes height is the same
+        circle = drawsvg.Circle(
+            cx=canvas_size * self.center_x,
+            cy=canvas_size * self.center_y,
+            r=canvas_size * self.radius,
+            fill=f"rgb({int(256*self.color[0])}, {int(256*self.color[1])}, {int(256*self.color[2])})",
+            fill_opacity=1,
+        )
+        d.append(circle)
+        return d
+
+    @override
+    def to_tensor(self) -> torch.Tensor:
+        return torch.tensor([self.center_x, self.center_y, self.radius, *self.color])
+
+    @override
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> "CircleParams":
+        return CircleParams(
+            tensor[0].item(),
+            tensor[1].item(),
+            tensor[2].item(),
+            tuple(tensor[3:6].tolist()),
+        )
+
+    def __str__(self) -> str:
+        """Format stroke with rounded floats and line breaks."""
+        return (
+            f"CircleStroke(\n"
+            f"  center=({self.center_x:.2f}, {self.center_y:.2f}),\n"
+            f"  radius={self.radius:.2f},\n"
+            f"  color=({self.color[0]:.2f}, {self.color[1]:.2f}, {self.color[2]:.2f})\n"
+            f")"
+        )
 
 
-class Circle(Stroke):
-    """
-    Draws a circle with position, radius, and color.
-    """
+@dataclass
+class CircleGenerator(StrokeGenerator[CircleParams]):
+
     def __init__(self):
-        super().__init__()
+        pass
 
-    @property
-    def param_dim(self) -> int:
-        return 6 # 2 (position) + 1 (radius) + 3 (color)
-
-    def generate_params(
-        self, batch_size: int, rng: torch.Generator = None
-    ) -> torch.Tensor:
-        result = torch.rand(batch_size, self.param_dim, generator=rng)
+    @override
+    def generate(
+        self, N: int, rng: torch.Generator | None = None
+    ) -> list[CircleParams]:
+        result = torch.rand(N, 6, generator=rng)
         radii = result[:, 2:3]
         # make small circles more likely
         # make zero size circles impossible
-        result[:, 2:3] = 0.01 + 0.99 * torch.exp(5 * radii) / torch.exp(torch.tensor(5))
-        return result
-
-    def draw(
-        self, params: torch.Tensor, canvas_size: int, debug: bool = False
-    ) -> torch.Tensor:
-        images = []
-        for param in params:
-            center = param[:2]
-            radius = param[2]
-            color = param[3:]
-            d = drawsvg.Drawing(canvas_size, canvas_size)
-            circle = drawsvg.Circle(
-                cx=canvas_size * center[0],
-                cy=canvas_size * center[1],
-                r=canvas_size * radius,
-                fill=f"rgb({int(256*color[0])}, {int(256*color[1])}, {int(256*color[2])})",
-                fill_opacity=1,
+        radii = 0.01 + 0.99 * torch.exp(5 * radii) / torch.exp(torch.tensor(5))
+        return [
+            CircleParams(
+                result[i, 0].item(),
+                result[i, 1].item(),
+                radii[i].item(),
+                tuple(result[i, 3:6].tolist()),
             )
-            d.append(circle)
-            image = drawsvg_to_pil(d)
-            images.append(image)  # type: ignore
-        return images
-
-    def params_to_str(self, params: torch.Tensor) -> list[str]:
-        result = []
-        for i in range(params.shape[0]):
-            center = format_float_list(params[i, :2])
-            radius = format_float_list(params[i, 2:3])
-            color = format_float_list(params[i, 3:6])
-            result.append(
-                "\n".join(
-                    [
-                        f"Circle(",
-                        f"    center={center},",
-                        f"    radius={radius},",
-                        f"    color={color}",
-                        f")",
-                    ]
-                )
-            )
-        return result
+            for i in range(N)
+        ]

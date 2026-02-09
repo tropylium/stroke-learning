@@ -1,6 +1,14 @@
-from .circle import Circle
-from .rectangle import Rectangle
-from .stroke import Stroke
-from .utils import anti_alias
+from .circle import CircleGenerator, CircleParams
+from .rectangle import RectangleGenerator, RectangleParams
+from .stroke import StrokeGenerator, StrokeParams
+from .utils import drawsvg_to_pil
 
-__all__ = ["Circle", "Rectangle", "Stroke", "anti_alias"]
+__all__ = [
+    "CircleGenerator",
+    "CircleParams",
+    "RectangleGenerator",
+    "RectangleParams",
+    "StrokeParams",
+    "StrokeGenerator",
+    "drawsvg_to_pil",
+]

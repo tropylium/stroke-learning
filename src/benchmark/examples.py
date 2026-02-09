@@ -4,62 +4,51 @@ import numpy as np
 import torch
 from PIL import Image
 
-from src.strokes.stroke import Stroke
+from src.strokes.stroke import StrokeGenerator
+from src.strokes.utils import stroke_to_pil
 
 
 def generate_examples(
-    stroke: Stroke,
+    generator: StrokeGenerator,
     num_examples: int,
     canvas_size: int,
-    device: str = "cpu",
-    seed: int = 0,
+    rng: torch.Generator,
 ):
     """
     Generate random stroke examples with parameters and rendered outputs.
 
     Args:
-        stroke: Stroke instance to generate examples for
+        generator: Generator instance to create strokes
         num_examples: Number of examples to generate
         canvas_size: Size of the canvas (height and width)
-        device: Device to use for torch operations
-        seed: Random seed for reproducible parameter generation
+        rng: Random number generator for reproducibility
 
     Returns:
-        List of (params_tensor, rendered_image_pil) tuples
+        List of (stroke_instance, rendered_image_pil) tuples
     """
-    # Set default device
-    torch.set_default_device(device)
+    # Generate random stroke instances
+    strokes = generator.generate(num_examples, rng=rng)
 
-    # Create RNG for reproducible parameter generation
-    rng = torch.Generator(device=device)
-    rng.manual_seed(seed)
-
-    # Generate random parameters
-    params = stroke.generate_params(num_examples, rng=rng)
-
-    # Draw all examples at once
-    rendered = stroke.draw(params, canvas_size, debug=False)
-
-    # Build examples list (rendered already contains PIL images)
+    # Render each stroke instance
     examples = []
-    for i in range(num_examples):
-        param = params[i]
-        img_pil = rendered[i]  # Already a PIL Image
-        examples.append((param, img_pil))
+    for stroke in strokes:
+        img_pil = stroke_to_pil(stroke, canvas_size)
+        examples.append((stroke, img_pil))
 
     return examples
 
 
-def format_params(params: torch.Tensor) -> str:
+def format_params(stroke) -> str:
     """
-    Format parameters as space-separated string with 2 decimal places, no leading zeros.
-    
+    Format stroke parameters as space-separated string with 2 decimal places, no leading zeros.
+
     Args:
-        params: Parameter tensor of shape (param_dim,)
-        
+        stroke: StrokeParams instance
+
     Returns:
         Formatted string like ".20 .35 .50"
     """
+    params = stroke.to_tensor()
     formatted = []
     for p in params:
         val = f"{p.item():.2f}"
@@ -75,53 +64,52 @@ def format_params(params: torch.Tensor) -> str:
 def format_examples_as_text(examples: list) -> str:
     """
     Format examples as text for LLM consumption (comma-separated, no leading zeros).
-    
+
     Args:
-        examples: List of (params_tensor, rendered_image_pil) tuples
-        
+        examples: List of (stroke_instance, rendered_image_pil) tuples
+
     Returns:
         Formatted text string with all example parameters, comma-separated
     """
     param_strings = []
-    for params, _ in examples:
-        param_str = format_params(params)
+    for stroke, _ in examples:
+        param_str = format_params(stroke)
         param_strings.append(param_str)
     return ", ".join(param_strings)
 
 
-def create_example_grid(examples: list, stroke: Stroke, canvas_size: int) -> Image.Image:
+def create_example_grid(examples: list, canvas_size: int) -> Image.Image:
     """
     Create a grid image showing only rendered outputs (no text).
-    
+
     Args:
-        examples: List of (params_tensor, rendered_image_pil) tuples
-        stroke: Stroke instance (for metadata)
+        examples: List of (stroke_instance, rendered_image_pil) tuples
         canvas_size: Size of rendered images
-        
+
     Returns:
         PIL Image showing grid of rendered examples
     """
     num_examples = len(examples)
-    
+
     # Calculate grid dimensions (try to make roughly square)
     cols = int(np.ceil(np.sqrt(num_examples)))
     rows = int(np.ceil(num_examples / cols))
-    
+
     padding = 10
-    
+
     # Create blank canvas
     grid_width = cols * canvas_size + (cols + 1) * padding
     grid_height = rows * canvas_size + (rows + 1) * padding
-    grid = Image.new('RGB', (grid_width, grid_height), color='white')
-    
+    grid = Image.new("RGB", (grid_width, grid_height), color="white")
+
     # Paste each example
-    for i, (params, img) in enumerate(examples):
+    for i, (stroke, img) in enumerate(examples):
         row = i // cols
         col = i % cols
-        
+
         x_pos = padding + col * (canvas_size + padding)
         y_pos = padding + row * (canvas_size + padding)
-        
+
         grid.paste(img, (x_pos, y_pos))
-    
+
     return grid
