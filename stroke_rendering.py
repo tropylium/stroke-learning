@@ -2,18 +2,18 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-import drawsvg
 import hydra
 import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader
 
 import wandb
-from src.strokes.dataset import StrokeDataset
-from src.strokes.registry import get_stroke
-from src.strokes.utils import drawsvg_to_pil
-from src.training.stroke_rendering.cnn import StrokeCNN, StrokeCNNConfig
+from src.training.stroke_rendering import (
+    StrokeCNN,
+    StrokeCNNConfig,
+    create_train_test_split,
+    generate_stroke_dataset,
+)
 
 
 def setup_logging(output_dir: Path) -> None:
@@ -56,26 +56,6 @@ def setup_output_dir(run_name: str = "") -> Path:
     output_dir = Path("output/stroke_rendering") / dir_name
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir
-
-
-def generate_dataset(stroke_name: str, total_size: int, canvas_size: int, seed: int, rng: torch.Generator):
-    """Generate synthetic stroke dataset."""
-    stroke_registry = get_stroke(stroke_name)
-    params_class = stroke_registry.Params
-    generator = stroke_registry.Generator()
-    
-    # Generate stroke parameters
-    params = generator.generate(total_size, rng)
-    
-    # Render images
-    images = []
-    for p in params:
-        drawing = drawsvg.Drawing(canvas_size, canvas_size)
-        p.draw(drawing, rng)
-        img = drawsvg_to_pil(drawing)
-        images.append(img)
-    
-    return params, images, params_class.param_dim()
 
 
 def train_epoch(model, dataloader, optimizer, device):
@@ -139,30 +119,24 @@ def main(config: DictConfig) -> None:
 
     # Generate dataset
     logger.info(f"Generating dataset for {config.stroke} strokes...")
-    params, images, param_dim = generate_dataset(
+    total_size = config.dataset.train_size + config.dataset.test_size
+    params, images, param_dim = generate_stroke_dataset(
         config.stroke,
-        config.dataset.train_size + config.dataset.test_size,
+        total_size,
         config.dataset.canvas_size,
         config.dataset.seed,
         rng,
     )
     logger.info(f"Generated {len(params)} samples with param_dim={param_dim}")
 
-    # Create datasets and dataloaders
-    train_set = StrokeDataset(
-        params[:config.dataset.train_size],
-        images[:config.dataset.train_size]
+    # Create train/test split
+    train_dataloader, test_dataloader = create_train_test_split(
+        params, images, config.dataset.train_size, config.training.batch_size
     )
-    test_set = StrokeDataset(
-        params[config.dataset.train_size:],
-        images[config.dataset.train_size:]
-    )
-
-    train_dataloader = DataLoader(train_set, batch_size=config.training.batch_size)
-    test_dataloader = DataLoader(test_set, batch_size=config.training.batch_size)
 
     logger.info(
-        f"Train set: {len(train_set)} samples, Test set: {len(test_set)} samples"
+        f"Train set: {config.dataset.train_size} samples, "
+        f"Test set: {total_size - config.dataset.train_size} samples"
     )
 
     # Initialize model
