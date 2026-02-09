@@ -113,7 +113,7 @@ def main(config: DictConfig) -> None:
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     rng = torch.Generator(device)
-    rng.manual_seed(config.dataset.seed)
+    rng.manual_seed(config.seed)
     logger.info(f"Using device: {device}")
     torch.set_default_device(device)
 
@@ -124,7 +124,6 @@ def main(config: DictConfig) -> None:
         config.stroke,
         total_size,
         config.dataset.canvas_size,
-        config.dataset.seed,
         rng,
     )
     logger.info(f"Generated {len(params)} samples with param_dim={param_dim}")

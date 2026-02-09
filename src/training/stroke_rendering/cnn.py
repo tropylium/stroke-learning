@@ -69,6 +69,7 @@ class UpScale(nn.Module):
     ) -> None:
         super().__init__()
         self.fc = nn.Linear(input_dim, output_dim)
+        # TODO: switch to layer norm? instance norm is more meant for convolutional/ spatial data
         self.norm = nn.InstanceNorm1d(output_dim) if apply_norm else nn.Identity()
         self.activation = nn.SiLU()
 

@@ -10,12 +10,14 @@ stroke: "rectangle"  # or "circle"
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
 
+# Random seed for reproducibility
+seed: 42
+
 # Dataset generation parameters
 dataset:
   test_size: 1000
   train_size: 9000
   canvas_size: 128
-  seed: 42
 
 # Training hyperparameters
 training:

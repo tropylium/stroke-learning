@@ -9,21 +9,16 @@ from src.strokes.utils import drawsvg_to_pil
 
 
 def generate_stroke_dataset(
-    stroke_name: str, 
-    total_size: int, 
-    canvas_size: int, 
-    seed: int, 
-    rng: torch.Generator
+    stroke_name: str, total_size: int, canvas_size: int, rng: torch.Generator
 ):
     """Generate synthetic stroke dataset.
-    
+
     Args:
         stroke_name: Name of stroke type (e.g., 'circle', 'rectangle')
         total_size: Total number of samples to generate
         canvas_size: Size of canvas for rendering
-        seed: Random seed for reproducibility
         rng: PyTorch random generator
-        
+
     Returns:
         tuple: (params, images, param_dim)
             - params: List of stroke parameters
@@ -33,10 +28,10 @@ def generate_stroke_dataset(
     stroke_registry = get_stroke(stroke_name)
     params_class = stroke_registry.Params
     generator = stroke_registry.Generator()
-    
+
     # Generate stroke parameters
     params = generator.generate(total_size, rng)
-    
+
     # Render images
     images = []
     for p in params:
@@ -44,7 +39,7 @@ def generate_stroke_dataset(
         p.draw(drawing, rng)
         img = drawsvg_to_pil(drawing)
         images.append(img)
-    
+
     return params, images, params_class.param_dim()
 
 
