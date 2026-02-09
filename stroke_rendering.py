@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +13,35 @@ import wandb
 from src.strokes.dataset import StrokeDataset
 from src.strokes.registry import get_stroke
 from src.strokes.utils import drawsvg_to_pil
-from src.training.stroke_rendering.cnn import StrokeCNN
+from src.training.stroke_rendering.cnn import StrokeCNN, StrokeCNNConfig
+
+
+def setup_logging(output_dir: Path) -> None:
+    """Setup logging to file and console."""
+    log_file = output_dir / "training.log"
+
+    # Create formatter
+    formatter = logging.Formatter(
+        "%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+    # File handler
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(formatter)
+
+    # Console handler
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+
+    # Configure root logger
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
+    # Remove any existing handlers
+    logger.handlers.clear()
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
 
 
 def setup_output_dir(run_name: str = "") -> Path:
@@ -26,7 +55,6 @@ def setup_output_dir(run_name: str = "") -> Path:
     dir_name = f"{timestamp}_{name}"
     output_dir = Path("output/stroke_rendering") / dir_name
     output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Output directory: {output_dir}")
     return output_dir
 
 
@@ -89,44 +117,37 @@ def evaluate(model, dataloader, device):
 def main(config: DictConfig) -> None:
     # Setup output directory (similar to benchmark logger)
     output_dir = setup_output_dir(config.get("name", ""))
-    
+
+    # Setup logging
+    setup_logging(output_dir)
+    logger = logging.getLogger(__name__)
+
+    logger.info(f"Output directory: {output_dir}")
+
     # Save config to output directory
     config_path = output_dir / "config.yaml"
     with open(config_path, "w") as f:
         OmegaConf.save(config, f)
-    print(f"Config saved to {config_path}")
-    
+    logger.info(f"Config saved to {config_path}")
+
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     rng = torch.Generator(device)
     rng.manual_seed(config.dataset.seed)
-    print(f"Using device: {device}")
+    logger.info(f"Using device: {device}")
     torch.set_default_device(device)
-    
-    # Initialize WandB
-    # Use config.name as WandB run name if wandb.name is not specified
-    wandb_run_name = config.wandb.name if config.wandb.name else config.get("name", None)
-    wandb_run_name = wandb_run_name if wandb_run_name else None  # Convert empty string to None
-    
-    wandb.init(
-        project=config.wandb.project,
-        entity=config.wandb.entity,
-        name=wandb_run_name,
-        tags=config.wandb.tags,
-        config=OmegaConf.to_container(config, resolve=True)
-    )
-    
+
     # Generate dataset
-    print(f"Generating dataset for {config.stroke} strokes...")
+    logger.info(f"Generating dataset for {config.stroke} strokes...")
     params, images, param_dim = generate_dataset(
         config.stroke,
-        config.dataset.total_size,
+        config.dataset.train_size + config.dataset.test_size,
         config.dataset.canvas_size,
         config.dataset.seed,
-        rng
+        rng,
     )
-    print(f"Generated {len(params)} samples with param_dim={param_dim}")
-    
+    logger.info(f"Generated {len(params)} samples with param_dim={param_dim}")
+
     # Create datasets and dataloaders
     train_set = StrokeDataset(
         params[:config.dataset.train_size],
@@ -136,49 +157,99 @@ def main(config: DictConfig) -> None:
         params[config.dataset.train_size:],
         images[config.dataset.train_size:]
     )
-    
+
     train_dataloader = DataLoader(train_set, batch_size=config.training.batch_size)
     test_dataloader = DataLoader(test_set, batch_size=config.training.batch_size)
-    
-    print(f"Train set: {len(train_set)} samples, Test set: {len(test_set)} samples")
-    
+
+    logger.info(
+        f"Train set: {len(train_set)} samples, Test set: {len(test_set)} samples"
+    )
+
     # Initialize model
-    model = StrokeCNN(
+    model_config = StrokeCNNConfig(
         stroke_param_dim=param_dim,
         image_size=config.model.image_size,
-        image_channels=config.model.image_channels
+        image_channels=config.model.image_channels,
     )
-    print(f"Model initialized with {sum(p.numel() for p in model.parameters())} parameters")
-    
+    model = StrokeCNN(model_config)
+    model = model.to(device)
+
+    # Log model architecture for sanity check
+    logger.info("\n" + "=" * 80)
+    logger.info("Model Architecture:")
+    logger.info("=" * 80)
+    logger.info(f"\n{model}")
+    logger.info("\n" + "=" * 80)
+    logger.info(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
+    logger.info(
+        f"Initial channels: {model.initial_channels}, Initial spatial size: {model.initial_spatial_size}x{model.initial_spatial_size}"
+    )
+    logger.info(
+        f"Output size: {config.model.image_channels}x{config.model.image_size}x{config.model.image_size}"
+    )
+    logger.info("=" * 80 + "\n")
+
     # Setup optimizer and scheduler
     optimizer = torch.optim.Adam(model.parameters(), lr=config.training.learning_rate)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=config.training.epochs
     )
-    
+
+    # Initialize WandB (after all initialization is complete to avoid logging failed runs)
+    logger.info("Initializing WandB...")
+    wandb_run_name = (
+        config.wandb.name if config.wandb.name else config.get("name", None)
+    )
+    wandb_run_name = (
+        wandb_run_name if wandb_run_name else None
+    )  # Convert empty string to None
+
+    wandb.init(
+        project=config.wandb.project,
+        entity=config.wandb.entity,
+        name=wandb_run_name,
+        tags=config.wandb.tags,
+        config=OmegaConf.to_container(config, resolve=True),
+    )
+
+    # Log model metadata to WandB
+    total_params = sum(p.numel() for p in model.parameters())
+    wandb.log(
+        {
+            "model/total_parameters": total_params,
+            "model/initial_channels": model.initial_channels,
+            "model/initial_spatial_size": model.initial_spatial_size,
+        },
+        step=0,
+    )
+
     # Training loop
-    print(f"\nStarting training for {config.training.epochs} epochs...")
+    logger.info(f"Starting training for {config.training.epochs} epochs...")
     for epoch in range(config.training.epochs):
         train_loss = train_epoch(model, train_dataloader, optimizer, device)
         scheduler.step()
-        
+
         # Log training loss
         if epoch % config.wandb.log_interval == 0:
             wandb.log({"train_loss": train_loss, "lr": scheduler.get_last_lr()[0]}, step=epoch)
-            print(f"Epoch {epoch+1}/{config.training.epochs} - Train Loss: {train_loss:.6f}")
-        
+            logger.info(
+                f"Epoch {epoch+1}/{config.training.epochs} - Train Loss: {train_loss:.6f}"
+            )
+
         # Evaluate on test set
         if epoch % config.wandb.test_interval == 0:
             test_loss = evaluate(model, test_dataloader, device)
             wandb.log({"test_loss": test_loss}, step=epoch)
-            print(f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}")
-    
+            logger.info(
+                f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
+            )
+
     # Final evaluation
-    print("\nRunning final evaluation...")
+    logger.info("Running final evaluation...")
     final_test_loss = evaluate(model, test_dataloader, device)
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
-    print(f"Final Test Loss: {final_test_loss:.6f}")
-    
+    logger.info(f"Final Test Loss: {final_test_loss:.6f}")
+
     # Save model locally (always save to output directory)
     model_path = output_dir / "final_model.pt"
     torch.save({
@@ -187,17 +258,17 @@ def main(config: DictConfig) -> None:
         'final_test_loss': final_test_loss,
         'epoch': config.training.epochs,
     }, model_path)
-    print(f"Model saved to {model_path}")
-    
+    logger.info(f"Model saved to {model_path}")
+
     # Optionally upload to WandB (controlled by config)
     if config.wandb.get("save_model", False):
         wandb.save(str(model_path))
-        print("Model uploaded to WandB")
+        logger.info("Model uploaded to WandB")
     else:
-        print("Model kept local only (not uploaded to WandB)")
-    
+        logger.info("Model kept local only (not uploaded to WandB)")
+
     wandb.finish()
-    print(f"\nRun complete! All outputs saved to: {output_dir}")
+    logger.info(f"Run complete! All outputs saved to: {output_dir}")
 
 
 if __name__ == "__main__":

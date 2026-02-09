@@ -30,6 +30,9 @@ model:
   stroke_param_dim: null  # Set automatically based on stroke type
   image_size: 128
   image_channels: 3
+  num_linear_layers: 4
+  transition_hidden_dim: 4096
+  num_conv_blocks: 3
 
 # WandB configuration
 wandb:
