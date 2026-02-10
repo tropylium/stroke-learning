@@ -1,0 +1,59 @@
+# Inverse Rendering Training Configuration
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled  
+  - override hydra/job_logging: disabled
+
+# Stroke type to train on
+stroke: "rectangle"  # or "circle"
+
+# Optional run name (used in output directory: {timestamp}_{name})
+name: ""
+
+# Random seed for reproducibility
+seed: 42
+
+# Dataset generation parameters
+dataset:
+  test_size: 1000
+  train_size: 9000
+  canvas_size: 128
+
+# Training hyperparameters
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.001  # Lower LR for inverse problem
+  # Loss function
+  loss: "mse"  # Mean Squared Error on stroke parameters
+  
+# Model architecture parameters
+model:
+  stroke_param_dim: null  # Set automatically based on stroke type
+  image_size: 128
+  image_channels: 3
+  num_linear_layers: 4
+  transition_hidden_dim: 4096
+  num_conv_blocks: 3
+  use_residual_connections: true  # Enable/disable residual shortcuts in conv blocks
+
+# WandB configuration
+wandb:
+  project: "stroke-learning|inverse-rendering"
+  entity: null  # Set to your wandb username/team or leave null
+  name: null  # Run name in WandB UI (auto-generated if null)
+  tags: []
+  log_interval: 1  # Log training loss every N epochs
+  test_interval: 10  # Evaluate on test set every N epochs
+  save_model: false  # Upload model to WandB (set to false to keep local only)
+
+# Device configuration
+device: "cuda"  # or "cpu"
+
+# Hydra configuration
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
