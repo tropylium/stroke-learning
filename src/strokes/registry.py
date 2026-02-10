@@ -3,6 +3,7 @@ from typing import NamedTuple, Type
 """Registry for dynamic stroke generator loading."""
 
 from .circle import CircleGenerator, CircleParams
+from .line import LineGenerator, LineParams
 from .rectangle import RectangleGenerator, RectangleParams
 from .stroke import StrokeGenerator, StrokeParams
 
@@ -16,6 +17,7 @@ class StrokeRegistry(NamedTuple):
 REGISTRY = {
     "circle": StrokeRegistry(CircleGenerator, CircleParams),
     "rectangle": StrokeRegistry(RectangleGenerator, RectangleParams),
+    "line": StrokeRegistry(LineGenerator, LineParams),
 }
 
 

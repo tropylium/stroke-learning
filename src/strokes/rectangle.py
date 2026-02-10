@@ -5,6 +5,7 @@ import drawsvg
 import torch
 
 from .stroke import StrokeGenerator, StrokeParams
+from .utils import to_rgb_hex
 
 
 @dataclass
@@ -39,7 +40,7 @@ class RectangleParams(StrokeParams):
             y=y,
             width=canvas_size * self.width,
             height=canvas_size * self.height,
-            fill=f"rgb({int(256*self.color[0])}, {int(256*self.color[1])}, {int(256*self.color[2])})",
+            fill=to_rgb_hex(self.color),
             fill_opacity=1,
         )
         d.append(rect)

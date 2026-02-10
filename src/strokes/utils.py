@@ -120,3 +120,7 @@ def nice_image_border(ax: plt.Axes):
     for spine in ax.spines.values():
         spine.set_edgecolor("black")
         spine.set_linewidth(2)
+
+
+def to_rgb_hex(color: tuple[float, float, float]) -> str:
+    return f"rgb({int(256*color[0])}, {int(256*color[1])}, {int(256*color[2])})"
