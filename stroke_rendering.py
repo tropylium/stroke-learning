@@ -110,6 +110,21 @@ def main(config: DictConfig) -> None:
         OmegaConf.save(config, f)
     logger.info(f"Config saved to {config_path}")
 
+    # Validate and set image_type
+    image_type = config.dataset.get("image_type", "RGB")
+    if image_type not in ["RGB", "RGBA"]:
+        raise ValueError(
+            f"dataset.image_type must be 'RGB' or 'RGBA', got {image_type}"
+        )
+
+    # Automatically set image_channels based on image_type
+    if image_type == "RGB":
+        image_channels = 3
+    else:  # RGBA
+        image_channels = 4
+
+    logger.info(f"Using image type: {image_type} ({image_channels} channels)")
+
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     rng = torch.Generator(device)
@@ -125,12 +140,17 @@ def main(config: DictConfig) -> None:
         total_size,
         config.dataset.canvas_size,
         rng,
+        image_type=image_type,
     )
     logger.info(f"Generated {len(params)} samples with param_dim={param_dim}")
 
     # Create train/test split
     train_dataloader, test_dataloader = create_train_test_split(
-        params, images, config.dataset.train_size, config.training.batch_size
+        params,
+        images,
+        config.dataset.train_size,
+        config.training.batch_size,
+        image_type=image_type,
     )
 
     logger.info(
@@ -138,11 +158,14 @@ def main(config: DictConfig) -> None:
         f"Test set: {total_size - config.dataset.train_size} samples"
     )
 
-    # Initialize model
+    # Initialize model (use automatically determined image_channels)
     model_config = StrokeCNNConfig(
         stroke_param_dim=param_dim,
         image_size=config.model.image_size,
-        image_channels=config.model.image_channels,
+        image_channels=image_channels,
+        num_linear_layers=config.model.num_linear_layers,
+        transition_hidden_dim=config.model.transition_hidden_dim,
+        num_conv_blocks=config.model.num_conv_blocks,
     )
     model = StrokeCNN(model_config)
     model = model.to(device)
@@ -158,7 +181,7 @@ def main(config: DictConfig) -> None:
         f"Initial channels: {model.initial_channels}, Initial spatial size: {model.initial_spatial_size}x{model.initial_spatial_size}"
     )
     logger.info(
-        f"Output size: {config.model.image_channels}x{config.model.image_size}x{config.model.image_size}"
+        f"Output size: {image_channels}x{config.model.image_size}x{config.model.image_size}"
     )
     logger.info("=" * 80 + "\n")
 
