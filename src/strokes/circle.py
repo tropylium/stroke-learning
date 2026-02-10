@@ -5,6 +5,7 @@ import drawsvg
 import torch
 
 from .stroke import StrokeGenerator, StrokeParams
+from .utils import to_rgb_hex
 
 
 @dataclass
@@ -28,7 +29,7 @@ class CircleParams(StrokeParams):
             cx=canvas_size * self.center_x,
             cy=canvas_size * self.center_y,
             r=canvas_size * self.radius,
-            fill=f"rgb({int(256*self.color[0])}, {int(256*self.color[1])}, {int(256*self.color[2])})",
+            fill=to_rgb_hex(self.color),
             fill_opacity=1,
         )
         d.append(circle)

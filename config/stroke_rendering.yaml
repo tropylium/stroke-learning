@@ -18,7 +18,7 @@ dataset:
   test_size: 1000
   train_size: 9000
   canvas_size: 128
-  image_type: "RGB"  # "RGB" (3 channels, dark background) or "RGBA" (4 channels, transparent background)
+  image_type: "RGBA"  # "RGB" (3 channels, dark background) or "RGBA" (4 channels, transparent background)
 
 # Training hyperparameters
 training:
