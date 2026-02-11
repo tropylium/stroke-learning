@@ -1,6 +1,7 @@
 # Benchmark configuration
 defaults:
   - benchmark-model: "openai"
+  - stroke: circle
   - _self_
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
@@ -16,7 +17,6 @@ title: ""
 
 # Stroke learning parameters
 num_examples: 10
-stroke: "circle"
 max_strokes: 20
 canvas_size: 128
 criterion: "mse"  # Evaluation metric for comparing target and rendered images

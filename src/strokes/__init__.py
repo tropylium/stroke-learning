@@ -1,17 +1,28 @@
-from .circle import CircleGenerator, CircleParams
-from .line import LineGenerator, LineParams
-from .rectangle import RectangleGenerator, RectangleParams
-from .stroke import StrokeGenerator, StrokeParams
-from .utils import drawsvg_to_pil
+from .circle import Circle, CircleConfig, CircleParams
+from .line import Line, LineConfig, LineParams
+from .rectangle import Rectangle, RectangleConfig, RectangleParams
+from .stroke import Stroke, StrokeConfig, StrokeParams
+from .utils import drawsvg_to_pil, pil_to_tensor, tensor_to_pil
 
 __all__ = [
-    "CircleGenerator",
-    "CircleParams",
-    "RectangleGenerator",
-    "RectangleParams",
-    "LineGenerator",
-    "LineParams",
+    # Stroke base classes
+    "Stroke",
+    "StrokeConfig",
     "StrokeParams",
-    "StrokeGenerator",
+    # Circle
+    "Circle",
+    "CircleConfig",
+    "CircleParams",
+    # Rectangle
+    "Rectangle",
+    "RectangleConfig",
+    "RectangleParams",
+    # Line
+    "Line",
+    "LineConfig",
+    "LineParams",
+    # Utilities
     "drawsvg_to_pil",
+    "pil_to_tensor",
+    "tensor_to_pil",
 ]

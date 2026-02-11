@@ -21,19 +21,20 @@ def drawsvg_to_pil(drawing: drawsvg.Drawing) -> Image.Image:
     return Image.open(buff)
 
 
-def stroke_to_pil(stroke, canvas_size: int) -> Image.Image:
+def stroke_to_pil(stroke, params, canvas_size: int) -> Image.Image:
     """
-    Render a single stroke instance to a PIL Image.
+    Render a single stroke to a PIL Image.
 
     Args:
-        stroke: StrokeParams instance to render
+        stroke: Stroke instance (used for drawing)
+        params: StrokeParams instance to render
         canvas_size: Size of the canvas (height and width)
 
     Returns:
         PIL Image of the rendered stroke
     """
     d = drawsvg.Drawing(canvas_size, canvas_size, origin=(0, 0))
-    stroke.draw(d)
+    stroke.draw(d, params)
     return drawsvg_to_pil(d)
 
 

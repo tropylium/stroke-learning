@@ -1,9 +1,10 @@
 """Parse LLM responses and render stroke outputs."""
 
+import drawsvg
 import torch
 from PIL import Image
 
-from src.strokes.utils import stroke_to_pil
+from src.strokes.utils import drawsvg_to_pil
 
 
 def parse_stroke_params(response: str, param_dim: int) -> tuple[torch.Tensor | None, str]:
@@ -95,33 +96,33 @@ def parse_stroke_params(response: str, param_dim: int) -> tuple[torch.Tensor | N
 
 
 def render_parsed_strokes(
-    params: torch.Tensor,
-    stroke_class,
+    params_tensor: torch.Tensor,
+    stroke,
     canvas_size: int,
 ) -> Image.Image:
     """
     Render strokes from parsed parameters onto a canvas.
 
     Args:
-        params: Parsed parameters with shape (num_strokes, param_dim)
-        stroke_class: StrokeParams class to create instances from tensors
+        params_tensor: Parsed parameters with shape (num_strokes, param_dim)
+        stroke: Stroke instance (used for tensor_to_params and drawing)
         canvas_size: Size of the canvas (height and width)
 
     Returns:
         PIL Image of the rendered result
     """
-    num_strokes = params.shape[0]
+    # Convert tensor to params list
+    params_list = stroke.tensor_to_params(params_tensor)
 
     # Create blank PIL canvas
     canvas = Image.new("RGB", (canvas_size, canvas_size), color=(0, 0, 0))
 
     # Render and composite each stroke
-    for i in range(num_strokes):
-        stroke_params = params[i]
-        # Create stroke instance from tensor
-        stroke = stroke_class.from_tensor(stroke_params)
+    for params in params_list:
         # Render stroke to PIL image
-        stroke_img = stroke_to_pil(stroke, canvas_size)
+        drawing = drawsvg.Drawing(canvas_size, canvas_size)
+        stroke.draw(drawing, params)
+        stroke_img = drawsvg_to_pil(drawing)
 
         # Composite: paste stroke where it's not black (non-zero)
         # Create mask from stroke image (non-black pixels)

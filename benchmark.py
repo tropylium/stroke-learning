@@ -49,12 +49,13 @@ def main(config: DictConfig) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    # Load stroke params class and generator from config
-    stroke_name = config.stroke
+    # Load stroke class from config
+    stroke_name = config.stroke.name
     print(f"Loading stroke: {stroke_name}")
-    stroke_registry = get_stroke(stroke_name)
-    params_class = stroke_registry.Params
-    generator = stroke_registry.Generator()
+    stroke_class = get_stroke(stroke_name)
+    # Convert config.stroke dict to StrokeConfig instance
+    stroke_config = stroke_class.ConfigClass(**config.stroke)
+    stroke = stroke_class(stroke_config)
 
     # Generate examples
     num_examples = config.num_examples
@@ -68,12 +69,12 @@ def main(config: DictConfig) -> None:
     rng = torch.Generator()
     rng.manual_seed(seed)
 
-    examples = generate_examples(generator, num_examples, canvas_size, rng)
+    examples = generate_examples(stroke, num_examples, canvas_size, rng)
 
     # Create example grid and format parameters as text
     print("Creating example grid...")
     example_grid = create_example_grid(examples, canvas_size)
-    example_params_text = format_examples_as_text(examples)
+    example_params_text = format_examples_as_text(examples, stroke)
 
     # Get the selected model provider from the config
     provider_name = config["benchmark-model"].name
@@ -86,7 +87,7 @@ def main(config: DictConfig) -> None:
     logger.add_system_message(config["benchmark-model"].system_prompt)
 
     # Send examples once at the beginning
-    param_dim = params_class.param_dim()
+    param_dim = stroke.param_dim()
     max_strokes = config.max_strokes
 
     examples_text = f"Here are example stroke parameters and their rendered outputs. Each stroke has {param_dim} parameters:\n\n{example_params_text}\n\nThe rendered outputs are shown in the grid below, corresponding to the examples in left-to-right, top-to-bottom reading order."
@@ -180,9 +181,7 @@ def main(config: DictConfig) -> None:
 
         # Parse the response
         print("Parsing stroke parameters...")
-        parsed_params, parse_error = parse_stroke_params(
-            response, params_class.param_dim()
-        )
+        parsed_params, parse_error = parse_stroke_params(response, stroke.param_dim())
 
         # Initialize stats for this image
         img_stats = {
@@ -205,9 +204,7 @@ def main(config: DictConfig) -> None:
             # Render LLM's output
             print("Rendering LLM output...")
             try:
-                llm_output = render_parsed_strokes(
-                    parsed_params, params_class, canvas_size
-                )
+                llm_output = render_parsed_strokes(parsed_params, stroke, canvas_size)
                 logger.save_image(llm_output, f"llm_output_{img_idx}")
                 print("LLM output rendered successfully")
 

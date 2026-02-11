@@ -1,38 +1,38 @@
-from typing import NamedTuple, Type
+from typing import Type
 
-"""Registry for dynamic stroke generator loading."""
+"""Registry for dynamic stroke loading."""
 
-from .circle import CircleGenerator, CircleParams
-from .line import LineGenerator, LineParams
-from .rectangle import RectangleGenerator, RectangleParams
-from .stroke import StrokeGenerator, StrokeParams
+from .circle import Circle, CircleConfig, CircleParams
+from .line import Line, LineConfig, LineParams
+from .rectangle import Rectangle, RectangleConfig, RectangleParams
+from .stroke import Stroke
 
-
-class StrokeRegistry(NamedTuple):
-    Generator: Type[StrokeGenerator]
-    Params: Type[StrokeParams]
-
-
-# Registry mapping stroke names to their generator classes
-REGISTRY = {
-    "circle": StrokeRegistry(CircleGenerator, CircleParams),
-    "rectangle": StrokeRegistry(RectangleGenerator, RectangleParams),
-    "line": StrokeRegistry(LineGenerator, LineParams),
+# Registry mapping stroke names to their stroke classes
+REGISTRY: dict[str, Type[Stroke]] = {
+    "circle": Circle,
+    "rectangle": Rectangle,
+    "line": Line,
 }
 
 
-def get_stroke(stroke_name: str) -> StrokeRegistry:
+def get_stroke(stroke_name: str) -> Type[Stroke]:
     """
-    Factory function to create a stroke generator instance based on name.
-    
+    Get a stroke class by name.
+
     Args:
-        stroke_name: Name of the stroke (e.g., "circle", "rectangle")
-        
+        stroke_name: Name of the stroke (e.g., "circle", "rectangle", "line")
+
     Returns:
-        Instantiated stroke generator object
-        
+        Stroke class (not instantiated)
+
     Raises:
         ValueError: If stroke_name is not recognized
+
+    Example:
+        stroke_class = get_stroke("circle")
+        config = CircleConfig()
+        stroke = stroke_class(config)
+        params = stroke.generate(N=10)
     """
     if stroke_name not in REGISTRY:
         available = ", ".join(REGISTRY.keys())
