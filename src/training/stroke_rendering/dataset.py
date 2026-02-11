@@ -30,28 +30,33 @@ def generate_stroke_dataset(
             - images: List of PIL images (in RGB or RGBA mode)
             - param_dim: Dimension of parameter space
     """
-    stroke_registry = get_stroke(stroke_name)
-    params_class = stroke_registry.Params
-    generator = stroke_registry.Generator()
+    # Get stroke class and create instance with default config
+    stroke_class = get_stroke(stroke_name)
+    stroke = stroke_class.default()
 
     # Generate stroke parameters
-    params = generator.generate(total_size, rng)
+    params = stroke.generate(total_size, rng)
 
     # Render images
     images = []
     for p in params:
         drawing = drawsvg.Drawing(canvas_size, canvas_size)
-        p.draw(drawing, rng)
+        stroke.draw(drawing, p, rng)
         img = drawsvg_to_pil(drawing)
         # Convert to desired format (RGB or RGBA)
         img = img.convert(image_type)
         images.append(img)
 
-    return params, images, params_class.param_dim()
+    return params, images, stroke.param_dim()
 
 
 def create_train_test_split(
-    params, images, train_size: int, batch_size: int, image_type: str = "RGB"
+    params,
+    images,
+    train_size: int,
+    batch_size: int,
+    image_type: str = "RGB",
+    stroke_name: str = None,
 ):
     """Create train/test dataloaders from parameters and images.
 
@@ -61,17 +66,22 @@ def create_train_test_split(
         train_size: Number of samples for training
         batch_size: Batch size for dataloaders
         image_type: Either "RGB" (3 channels) or "RGBA" (4 channels)
+        stroke_name: Name of stroke type (needed to get the stroke class for tensor conversion)
 
     Returns:
         tuple: (train_dataloader, test_dataloader)
     """
     from torch.utils.data import DataLoader
 
+    # Get stroke class for tensor conversion
+    stroke_class = get_stroke(stroke_name)
+    stroke = stroke_class.default()
+
     train_set = StrokeDataset(
-        params[:train_size], images[:train_size], image_type=image_type
+        params[:train_size], images[:train_size], stroke, image_type=image_type
     )
     test_set = StrokeDataset(
-        params[train_size:], images[train_size:], image_type=image_type
+        params[train_size:], images[train_size:], stroke, image_type=image_type
     )
 
     train_dataloader = DataLoader(train_set, batch_size=batch_size)

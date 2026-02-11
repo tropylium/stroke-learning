@@ -4,12 +4,12 @@ import numpy as np
 import torch
 from PIL import Image
 
-from src.strokes.stroke import StrokeGenerator
+from src.strokes.stroke import Stroke
 from src.strokes.utils import stroke_to_pil
 
 
 def generate_examples(
-    generator: StrokeGenerator,
+    stroke: Stroke,
     num_examples: int,
     canvas_size: int,
     rng: torch.Generator,
@@ -18,39 +18,40 @@ def generate_examples(
     Generate random stroke examples with parameters and rendered outputs.
 
     Args:
-        generator: Generator instance to create strokes
+        stroke: Stroke instance to generate examples
         num_examples: Number of examples to generate
         canvas_size: Size of the canvas (height and width)
         rng: Random number generator for reproducibility
 
     Returns:
-        List of (stroke_instance, rendered_image_pil) tuples
+        List of (params_instance, rendered_image_pil) tuples
     """
-    # Generate random stroke instances
-    strokes = generator.generate(num_examples, rng=rng)
+    # Generate random stroke parameters
+    params = stroke.generate(num_examples, rng=rng)
 
-    # Render each stroke instance
+    # Render each stroke parameter
     examples = []
-    for stroke in strokes:
-        img_pil = stroke_to_pil(stroke, canvas_size)
-        examples.append((stroke, img_pil))
+    for p in params:
+        img_pil = stroke_to_pil(stroke, p, canvas_size)
+        examples.append((p, img_pil))
 
     return examples
 
 
-def format_params(stroke) -> str:
+def format_params(stroke: Stroke, params) -> str:
     """
     Format stroke parameters as space-separated string with 2 decimal places, no leading zeros.
 
     Args:
-        stroke: StrokeParams instance
+        stroke: Stroke instance for tensor conversion
+        params: StrokeParams instance
 
     Returns:
         Formatted string like ".20 .35 .50"
     """
-    params = stroke.to_tensor()
+    tensor = stroke.params_to_tensor([params])[0]
     formatted = []
-    for p in params:
+    for p in tensor:
         val = f"{p.item():.2f}"
         # Remove leading zero
         if val.startswith("0."):
@@ -61,19 +62,24 @@ def format_params(stroke) -> str:
     return " ".join(formatted)
 
 
-def format_examples_as_text(examples: list) -> str:
+def format_examples_as_text(examples: list, stroke: Stroke = None) -> str:
     """
     Format examples as text for LLM consumption (comma-separated, no leading zeros).
 
     Args:
-        examples: List of (stroke_instance, rendered_image_pil) tuples
+        examples: List of (params_instance, rendered_image_pil) tuples
+        stroke: Stroke instance for tensor conversion (if None, will be extracted from first example)
 
     Returns:
         Formatted text string with all example parameters, comma-separated
     """
     param_strings = []
-    for stroke, _ in examples:
-        param_str = format_params(stroke)
+    for params, _ in examples:
+        # Get stroke from the params if not provided
+        if stroke is None:
+            # This assumes we have access to stroke - in practice it's passed from caller
+            raise ValueError("stroke parameter is required")
+        param_str = format_params(stroke, params)
         param_strings.append(param_str)
     return ", ".join(param_strings)
 
@@ -83,7 +89,7 @@ def create_example_grid(examples: list, canvas_size: int) -> Image.Image:
     Create a grid image showing only rendered outputs (no text).
 
     Args:
-        examples: List of (stroke_instance, rendered_image_pil) tuples
+        examples: List of (params_instance, rendered_image_pil) tuples
         canvas_size: Size of rendered images
 
     Returns:
@@ -103,7 +109,7 @@ def create_example_grid(examples: list, canvas_size: int) -> Image.Image:
     grid = Image.new("RGB", (grid_width, grid_height), color="white")
 
     # Paste each example
-    for i, (stroke, img) in enumerate(examples):
+    for i, (params, img) in enumerate(examples):
         row = i // cols
         col = i % cols
 

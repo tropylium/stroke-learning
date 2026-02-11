@@ -4,8 +4,14 @@ from typing import override
 import drawsvg
 import torch
 
-from .stroke import StrokeGenerator, StrokeParams
+from .stroke import Stroke, StrokeConfig, StrokeParams
 from .utils import to_rgb_hex
+
+
+class CircleConfig(StrokeConfig):
+    """Configuration for circle stroke generation (currently no config options)."""
+
+    pass
 
 
 @dataclass
@@ -14,40 +20,6 @@ class CircleParams(StrokeParams):
     center_y: float
     radius: float
     color: tuple[float, float, float]
-
-    @override
-    @classmethod
-    def param_dim(cls) -> int:
-        return 6
-
-    @override
-    def draw(
-        self, d: drawsvg.Drawing, rng: torch.Generator | None = None
-    ) -> drawsvg.Drawing:
-        canvas_size = d.width  # assumes height is the same
-        circle = drawsvg.Circle(
-            cx=canvas_size * self.center_x,
-            cy=canvas_size * self.center_y,
-            r=canvas_size * self.radius,
-            fill=to_rgb_hex(self.color),
-            fill_opacity=1,
-        )
-        d.append(circle)
-        return d
-
-    @override
-    def to_tensor(self) -> torch.Tensor:
-        return torch.tensor([self.center_x, self.center_y, self.radius, *self.color])
-
-    @override
-    @classmethod
-    def from_tensor(cls, tensor: torch.Tensor) -> "CircleParams":
-        return CircleParams(
-            tensor[0].item(),
-            tensor[1].item(),
-            tensor[2].item(),
-            tuple(tensor[3:6].tolist()),
-        )
 
     def __str__(self) -> str:
         """Format stroke with rounded floats and line breaks."""
@@ -60,11 +32,14 @@ class CircleParams(StrokeParams):
         )
 
 
-@dataclass
-class CircleGenerator(StrokeGenerator[CircleParams]):
+class Circle(Stroke[CircleConfig, CircleParams]):
 
-    def __init__(self):
-        pass
+    ConfigClass = CircleConfig
+    ParamsClass = CircleParams
+
+    @override
+    def param_dim(self) -> int:
+        return 6
 
     @override
     def generate(
@@ -83,4 +58,40 @@ class CircleGenerator(StrokeGenerator[CircleParams]):
                 tuple(result[i, 3:6].tolist()),
             )
             for i in range(N)
+        ]
+
+    @override
+    def draw(
+        self,
+        drawing: drawsvg.Drawing,
+        param: CircleParams,
+        rng: torch.Generator | None = None,
+    ) -> drawsvg.Drawing:
+        canvas_size = drawing.width  # assumes height is the same
+        circle = drawsvg.Circle(
+            cx=canvas_size * param.center_x,
+            cy=canvas_size * param.center_y,
+            r=canvas_size * param.radius,
+            fill=to_rgb_hex(param.color),
+            fill_opacity=1,
+        )
+        drawing.append(circle)
+        return drawing
+
+    @override
+    def params_to_tensor(self, params: list[CircleParams]) -> torch.Tensor:
+        return torch.stack(
+            [torch.tensor([p.center_x, p.center_y, p.radius, *p.color]) for p in params]
+        )
+
+    @override
+    def tensor_to_params(self, tensor: torch.Tensor) -> list[CircleParams]:
+        return [
+            CircleParams(
+                tensor[i, 0].item(),
+                tensor[i, 1].item(),
+                tensor[i, 2].item(),
+                tuple(tensor[i, 3:6].tolist()),
+            )
+            for i in range(tensor.shape[0])
         ]

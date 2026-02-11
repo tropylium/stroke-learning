@@ -149,6 +149,7 @@ def main(config: DictConfig) -> None:
         config.dataset.train_size,
         config.training.batch_size,
         image_type=image_type,
+        stroke_name=config.stroke,
     )
 
     logger.info(

@@ -3,9 +3,17 @@ from typing import Generic, TypeVar
 
 import drawsvg
 import torch
+from pydantic import BaseModel
 
 # Define a type variable bound to Stroke
+TStrokeConfig = TypeVar("TStrokeConfig", bound="StrokeConfig")
 TStrokeParams = TypeVar("TStrokeParams", bound="StrokeParams")
+
+
+class StrokeConfig(BaseModel):
+    """
+    Base class for all stroke configurations. A stroke configuration represents the parameters that are used to generate a stroke.
+    """
 
 
 class StrokeParams(ABC):
@@ -14,62 +22,34 @@ class StrokeParams(ABC):
     with specific parameters (position, size, color, etc.).
     """
 
-    @classmethod
-    @abstractmethod
-    def param_dim(cls) -> int:
-        """
-        The dimension of the parameter space of the stroke (i.e. the number of parameters required to describe a stroke).
-        """
-        pass
 
-    @abstractmethod
-    def draw(
-        self, d: drawsvg.Drawing, rng: torch.Generator | None = None
-    ) -> drawsvg.Drawing:
-        """
-        Draw this stroke onto a drawsvg.Drawing object.
-
-        Args:
-            d: Drawing object to draw onto
-            rng: Optional random number generator (unused in most cases)
-
-        Returns:
-            The modified Drawing object
-        """
-        pass
-
-    @abstractmethod
-    def to_tensor(self) -> torch.Tensor:
-        """
-        Convert the stroke parameters to a tensor.
-
-        Returns:
-            Tensor of shape (param_dim,) containing the stroke parameters
-        """
-        pass
-
-    @classmethod
-    @abstractmethod
-    def from_tensor(cls, tensor: torch.Tensor) -> "StrokeParams":
-        """
-        Create a stroke instance from a parameter tensor.
-
-        Args:
-            tensor: Tensor of shape (param_dim,) containing stroke parameters
-
-        Returns:
-            Stroke instance
-        """
-        pass
-
-
-class StrokeGenerator(ABC, Generic[TStrokeParams]):
+class Stroke(ABC, Generic[TStrokeConfig, TStrokeParams]):
     """
     Base generator class for creating random stroke instances.
 
     This class is parameterized by the specific stroke type it generates,
-    e.g., StrokeGenerator[CircleStroke] generates CircleStroke instances.
+    e.g., Stroke[CircleConfig, CircleParams] generates CircleParams instances.
+
+    Class attributes (to be overridden by concrete classes):
+        ConfigClass: The configuration class type
+        ParamsClass: The parameters class type
     """
+
+    # Class attributes that concrete classes should override
+    ConfigClass: type[TStrokeConfig]
+    ParamsClass: type[TStrokeParams]
+
+    def __init__(self, config: TStrokeConfig):
+        self.config = config
+
+    @classmethod
+    def default(cls) -> "Stroke[TStrokeConfig, TStrokeParams]":
+        """Create a stroke instance with default config."""
+        return cls(cls.ConfigClass())
+
+    @abstractmethod
+    def param_dim(self) -> int:
+        pass
 
     @abstractmethod
     def generate(
@@ -84,5 +64,48 @@ class StrokeGenerator(ABC, Generic[TStrokeParams]):
 
         Returns:
             List of stroke instances of type TStroke
+        """
+        pass
+
+    @abstractmethod
+    def draw(
+        self,
+        drawing: drawsvg.Drawing,
+        param: TStrokeParams,
+        rng: torch.Generator | None = None,
+    ) -> drawsvg.Drawing:
+        """
+        Draw a single stroke onto an existing drawing.
+
+        Args:
+            drawing: The drawing to draw the stroke onto
+            param: The stroke parameters to draw
+            rng: Optional random number generator
+
+        Returns:
+            The modified drawing
+        """
+        pass
+
+    @abstractmethod
+    def params_to_tensor(self, params: list[TStrokeParams]) -> torch.Tensor:
+        """
+        Convert a list of stroke parameters to a tensor.
+
+        Args:
+            params: List of stroke parameters
+
+        Returns:
+            Tensor of shape (N, param_dim) containing the stroke parameters
+        """
+        pass
+
+    @abstractmethod
+    def tensor_to_params(self, tensor: torch.Tensor) -> list[TStrokeParams]:
+        """
+        Convert a tensor to a list of stroke parameters.
+
+        Args:
+            tensor: Tensor of shape (N, param_dim) containing the stroke parameters
         """
         pass
