@@ -8,12 +8,23 @@ import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
 
 import wandb
+from src.strokes.registry import get_stroke
+from src.strokes.stroke import Stroke
 from src.training.stroke_rendering import (
     StrokeCNN,
     StrokeCNNConfig,
     create_train_test_split,
     generate_stroke_dataset,
 )
+
+
+def setup_stroke(config: DictConfig) -> Stroke:
+    """Setup stroke with config from Hydra composition."""
+    stroke_name = config.stroke.name
+    stroke_class = get_stroke(stroke_name)
+    stroke_config = stroke_class.ConfigClass(**config.stroke)
+    stroke = stroke_class(stroke_config)
+    return stroke
 
 
 def setup_logging(output_dir: Path) -> None:
@@ -125,6 +136,10 @@ def main(config: DictConfig) -> None:
 
     logger.info(f"Using image type: {image_type} ({image_channels} channels)")
 
+    # Instantiate stroke with config from Hydra composition
+    stroke = setup_stroke(config)
+    logger.info(f"Using stroke: {config.stroke.name} with config: {stroke.config}")
+
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     rng = torch.Generator(device)
@@ -133,15 +148,16 @@ def main(config: DictConfig) -> None:
     torch.set_default_device(device)
 
     # Generate dataset
-    logger.info(f"Generating dataset for {config.stroke} strokes...")
+    logger.info(f"Generating dataset for {config.stroke.name} strokes...")
     total_size = config.dataset.train_size + config.dataset.test_size
-    params, images, param_dim = generate_stroke_dataset(
-        config.stroke,
+    params, images = generate_stroke_dataset(
+        stroke,
         total_size,
         config.dataset.canvas_size,
         rng,
         image_type=image_type,
     )
+    param_dim = stroke.param_dim()
     logger.info(f"Generated {len(params)} samples with param_dim={param_dim}")
 
     # Create train/test split
@@ -151,7 +167,7 @@ def main(config: DictConfig) -> None:
         config.dataset.train_size,
         config.training.batch_size,
         image_type=image_type,
-        stroke_name=config.stroke,
+        stroke=stroke,
     )
 
     logger.info(

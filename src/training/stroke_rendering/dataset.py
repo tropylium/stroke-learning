@@ -2,14 +2,15 @@
 
 import drawsvg
 import torch
+from torch.utils.data import DataLoader
 
 from src.strokes.dataset import StrokeDataset
-from src.strokes.registry import get_stroke
+from src.strokes.stroke import Stroke
 from src.strokes.utils import drawsvg_to_pil
 
 
 def generate_stroke_dataset(
-    stroke_name: str,
+    stroke: Stroke,
     total_size: int,
     canvas_size: int,
     rng: torch.Generator,
@@ -18,22 +19,17 @@ def generate_stroke_dataset(
     """Generate synthetic stroke dataset.
 
     Args:
-        stroke_name: Name of stroke type (e.g., 'circle', 'rectangle')
+        stroke: Stroke instance (with config already set)
         total_size: Total number of samples to generate
         canvas_size: Size of canvas for rendering
         rng: PyTorch random generator
         image_type: Either "RGB" (3 channels) or "RGBA" (4 channels)
 
     Returns:
-        tuple: (params, images, param_dim)
+        tuple: (params, images)
             - params: List of stroke parameters
             - images: List of PIL images (in RGB or RGBA mode)
-            - param_dim: Dimension of parameter space
     """
-    # Get stroke class and create instance with default config
-    stroke_class = get_stroke(stroke_name)
-    stroke = stroke_class.default()
-
     # Generate stroke parameters
     params = stroke.generate(total_size, rng)
 
@@ -47,7 +43,7 @@ def generate_stroke_dataset(
         img = img.convert(image_type)
         images.append(img)
 
-    return params, images, stroke.param_dim()
+    return params, images
 
 
 def create_train_test_split(
@@ -56,7 +52,7 @@ def create_train_test_split(
     train_size: int,
     batch_size: int,
     image_type: str = "RGB",
-    stroke_name: str = None,
+    stroke: Stroke = None,
 ):
     """Create train/test dataloaders from parameters and images.
 
@@ -71,12 +67,6 @@ def create_train_test_split(
     Returns:
         tuple: (train_dataloader, test_dataloader)
     """
-    from torch.utils.data import DataLoader
-
-    # Get stroke class for tensor conversion
-    stroke_class = get_stroke(stroke_name)
-    stroke = stroke_class.default()
-
     train_set = StrokeDataset(
         params[:train_size], images[:train_size], stroke, image_type=image_type
     )

@@ -1,11 +1,9 @@
 # Stroke Rendering Training Configuration
 defaults:
+  - stroke: rectangle
   - _self_
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
-
-# Stroke type to train on
-stroke: "rectangle"  # or "circle"
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""

@@ -50,10 +50,12 @@ def main(config: DictConfig) -> None:
     print(f"Using device: {device}")
 
     # Load stroke class from config
-    stroke_name = config.stroke
+    stroke_name = config.stroke.name
     print(f"Loading stroke: {stroke_name}")
     stroke_class = get_stroke(stroke_name)
-    stroke = stroke_class.default()
+    # Convert config.stroke dict to StrokeConfig instance
+    stroke_config = stroke_class.ConfigClass(**config.stroke)
+    stroke = stroke_class(stroke_config)
 
     # Generate examples
     num_examples = config.num_examples

@@ -1,0 +1,2 @@
+name: "line"
+break_symmetry: "none"  # Options: "none", "left", "right"
