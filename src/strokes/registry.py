@@ -34,8 +34,15 @@ def get_stroke(stroke_name: str) -> Type[Stroke]:
         stroke = stroke_class(config)
         params = stroke.generate(N=10)
     """
+    # Import choice here to avoid circular dependency
+    # (Choice imports from registry in its implementation)
+    if stroke_name == "choice":
+        from .choice import Choice
+
+        return Choice
+
     if stroke_name not in REGISTRY:
-        available = ", ".join(REGISTRY.keys())
+        available = ", ".join(list(REGISTRY.keys()) + ["choice"])
         raise ValueError(
             f"Unknown stroke type: {stroke_name}. "
             f"Available strokes: {available}"
