@@ -1,3 +1,4 @@
+from .choice import Choice, ChoiceConfig, ChoiceParams
 from .circle import Circle, CircleConfig, CircleParams
 from .line import Line, LineConfig, LineParams
 from .rectangle import Rectangle, RectangleConfig, RectangleParams
@@ -21,6 +22,10 @@ __all__ = [
     "Line",
     "LineConfig",
     "LineParams",
+    # Choice
+    "Choice",
+    "ChoiceConfig",
+    "ChoiceParams",
     # Utilities
     "drawsvg_to_pil",
     "pil_to_tensor",
