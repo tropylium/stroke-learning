@@ -109,3 +109,8 @@ class Stroke(ABC, Generic[TStrokeConfig, TStrokeParams]):
             tensor: Tensor of shape (N, param_dim) containing the stroke parameters
         """
         pass
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Stroke):
+            return False
+        return self.config == other.config

@@ -9,6 +9,7 @@ from .utils import to_rgb_hex
 
 
 class LineConfig(StrokeConfig):
+    name: Literal["line"] = "line"
     break_symmetry: Literal["none", "left", "right"] = (
         "none"  # have the start point always on the left or right (eliminate multiple representations of the same line), or do not break symmetry
     )
