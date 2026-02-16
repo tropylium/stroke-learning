@@ -1,0 +1,180 @@
+import logging
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from omegaconf import DictConfig, OmegaConf
+
+from src.dataset.stroke_dataset import StrokeDataset, StrokeDatasetConfig
+from src.strokes.registry import get_stroke
+from src.strokes.stroke import Stroke
+from src.training.inverse_rendering.cnn import StrokeCNN, StrokeCNNConfig
+from src.training.utils import get_image_channels
+
+
+def setup_stroke(config: DictConfig) -> Stroke:
+    """Setup stroke with config from Hydra composition."""
+    # get_stroke already handles instantiation from DictConfig
+    return get_stroke(config.stroke)
+
+
+def setup_dataset(
+    stroke: Stroke, config: DictConfig, logger: logging.Logger
+) -> StrokeDataset:
+    """Setup dataset with config from Hydra composition."""
+    dataset_config = StrokeDatasetConfig(
+        stroke=stroke,
+        data_dir=Path(config.dataset.data_dir),
+        length=config.dataset.length,
+        image_size=config.dataset.image_size,
+        image_type=config.dataset.image_type,
+        seed=config.dataset.seed,
+        recreate=config.dataset.get("recreate", False),
+    )
+    return StrokeDataset(dataset_config, logger=logger)
+
+
+def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:
+    """
+    Setup model with config from Hydra composition.
+    
+    Note: For inverse rendering, the model predicts stroke parameters from images.
+    Input: image (B, C, H, W) → Output: stroke params (B, param_dim)
+    """
+    model_config = StrokeCNNConfig(
+        stroke_param_dim=stroke.param_dim(),
+        image_size=config.dataset.image_size,
+        image_channels=get_image_channels(config.dataset.image_type),
+        num_linear_layers=config.model.num_linear_layers,
+        transition_hidden_dim=config.model.transition_hidden_dim,
+        num_conv_blocks=config.model.num_conv_blocks,
+        use_residual_connections=config.model.use_residual_connections,
+    )
+    return StrokeCNN(model_config)
+
+
+def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
+    """
+    Train model for one epoch (inverse rendering).
+    
+    Note: For inverse rendering, dataset returns (params, image) but we need
+    to predict params FROM images, so we swap them.
+    
+    Args:
+        model: PyTorch model
+        dataloader: Training dataloader
+        optimizer: Optimizer
+        device: Device (cpu or cuda)
+        loss_fn: Loss function (default: MSE)
+    
+    Returns:
+        Average loss for the epoch
+    """
+    model.train()
+    total_loss = 0.0
+    num_batches = 0
+    
+    for params, images in dataloader:
+        # Move data to device
+        images = images.to(device)
+        params = params.to(device)
+        
+        optimizer.zero_grad()
+        # Inverse rendering: predict params from images
+        predicted_params = model(images)
+        loss = loss_fn(predicted_params, params)
+        loss.backward()
+        optimizer.step()
+        
+        total_loss += loss.item()
+        num_batches += 1
+    
+    return total_loss / num_batches
+
+
+@torch.no_grad()
+def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
+    """
+    Evaluate model on test set (inverse rendering).
+    
+    Note: For inverse rendering, dataset returns (params, image) but we need
+    to predict params FROM images, so we swap them.
+    
+    Args:
+        model: PyTorch model
+        dataloader: Evaluation dataloader
+        device: Device (cpu or cuda)
+        loss_fn: Loss function (default: MSE)
+    
+    Returns:
+        Average loss over the dataset
+    """
+    model.eval()
+    total_loss = 0.0
+    num_batches = 0
+    
+    for params, images in dataloader:
+        # Move data to device
+        images = images.to(device)
+        params = params.to(device)
+        
+        # Inverse rendering: predict params from images
+        predicted_params = model(images)
+        loss = loss_fn(predicted_params, params)
+        total_loss += loss.item()
+        num_batches += 1
+    
+    return total_loss / num_batches
+
+
+def load_checkpoint(
+    run_dir: Path,
+    checkpoint_name: str = "final_model.pt",
+    device: torch.device = torch.device("cpu"),
+):
+    """
+    Load config, stroke, and model from a training run checkpoint.
+
+    Useful for visualization notebooks and resuming training.
+
+    Args:
+        run_dir: Path to training run directory
+                 (e.g., output/inverse_rendering/2026-02-11--14-30-00_my_run/)
+        checkpoint_name: Name of checkpoint file (default: "final_model.pt")
+        device: Device to load model on
+
+    Returns:
+        Tuple of (config, stroke, model, checkpoint_dict)
+        - config: OmegaConf DictConfig from the run
+        - stroke: Instantiated Stroke object
+        - model: Model with loaded weights, on specified device, in eval mode
+        - checkpoint_dict: Full checkpoint dictionary (contains metadata like epoch, loss, etc.)
+
+    Example:
+        >>> run_dir = Path("output/inverse_rendering/2026-02-11--14-30-00_test")
+        >>> config, stroke, model, ckpt = load_checkpoint(run_dir, device=torch.device("cuda"))
+        >>> # Model is ready for inference or visualization
+    """
+    # Load config
+    config_path = run_dir / "config.yaml"
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config not found at {config_path}")
+    config = OmegaConf.load(config_path)
+
+    # Setup stroke from config
+    stroke = setup_stroke(config)
+
+    # Setup model from config
+    model = setup_model(stroke, config)
+
+    # Load checkpoint
+    checkpoint_path = run_dir / checkpoint_name
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}")
+
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model = model.to(device)
+    model.eval()
+
+    return config, stroke, model, checkpoint
