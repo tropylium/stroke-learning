@@ -52,7 +52,11 @@ def main(config: DictConfig) -> None:
     logger.info(
         f"Creating {config.dataset.name} dataset for {config.stroke.name} strokes..."
     )
-    full_dataset = setup_dataset(stroke, config, logger)
+    # Pass device to dataset for GPU storage if num_workers=0
+    dataset_device = device if config.training.num_workers == 0 else None
+    if dataset_device is not None:
+        logger.info(f"Storing dataset tensors on {dataset_device} (num_workers=0)")
+    full_dataset = setup_dataset(stroke, config, logger, device=dataset_device)
 
     # Split into train/test
     train_dataset = torch.utils.data.Subset(
@@ -63,16 +67,20 @@ def main(config: DictConfig) -> None:
     )
 
     # Create dataloaders
+    # Note: pin_memory only if dataset is on CPU (dataset_device is None)
+    pin_memory = (dataset_device is None) and (device.type == "cuda")
     train_dataloader = DataLoader(
         train_dataset, 
         batch_size=config.training.batch_size,
         num_workers=config.training.num_workers,
-        shuffle=True
+        shuffle=True,
+        pin_memory=pin_memory,
     )
     test_dataloader = DataLoader(
         test_dataset, 
         batch_size=config.training.batch_size,
-        num_workers=config.training.num_workers
+        num_workers=config.training.num_workers,
+        pin_memory=pin_memory,
     )
 
     param_dim = stroke.param_dim()

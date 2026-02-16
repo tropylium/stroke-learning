@@ -18,9 +18,17 @@ def setup_stroke(config: DictConfig) -> Stroke:
 
 
 def setup_dataset(
-    stroke: Stroke, config: DictConfig, logger: logging.Logger
+    stroke: Stroke, config: DictConfig, logger: logging.Logger, device: torch.device = None
 ) -> StrokeDataset:
-    """Setup dataset with config from Hydra composition."""
+    """Setup dataset with config from Hydra composition.
+    
+    Args:
+        stroke: Stroke instance
+        config: Hydra config
+        logger: Logger instance
+        device: Device to store tensors on. If None, uses CPU. Pass GPU device to avoid
+                transfer overhead during training (only if num_workers=0 in DataLoader).
+    """
     dataset_config = StrokeDatasetConfig(
         stroke=stroke,
         data_dir=Path(config.dataset.data_dir),
@@ -30,7 +38,7 @@ def setup_dataset(
         seed=config.dataset.seed,
         recreate=config.dataset.recreate,
     )
-    return StrokeDataset(dataset_config, logger=logger)
+    return StrokeDataset(dataset_config, logger=logger, device=device)
 
 
 def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:

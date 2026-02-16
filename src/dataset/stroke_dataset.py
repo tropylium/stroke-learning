@@ -63,20 +63,26 @@ class StrokeDataset(Dataset):
         self,
         config: StrokeDatasetConfig,
         logger: logging.Logger,
+        device: torch.device = None,
     ):
         """
         Create a dataset of stroke parameters and their rendered images.
 
         Args:
             config: StrokeDatasetConfig with all dataset parameters
+            logger: Logger for informational messages
+            device: Device to store tensors on. If None, uses CPU. For GPU training,
+                    pass the target device to avoid CPU→GPU transfer overhead during training.
             
         Note:
-            Dataset tensors are always kept on CPU for compatibility with DataLoader workers.
-            Move to desired device during training (e.g., in training loop or collate_fn).
+            - RNG is always on CPU for reproducibility regardless of tensor device
+            - For multi-worker DataLoader (num_workers > 0), tensors MUST be on CPU
+            - For single-worker DataLoader (num_workers = 0), tensors can be on GPU
         """
         self.config = config
-        # Always use CPU for dataset generation/storage to avoid multiprocessing issues
-        self.rng = torch.Generator().manual_seed(self.config.seed)
+        self.device = device if device is not None else torch.device("cpu")
+        # RNG always on CPU for reproducibility
+        self.rng = torch.Generator(device="cpu").manual_seed(self.config.seed)
 
         if self.config.data_dir.exists() and not self.config.recreate:
             logger.info(f"Loading existing dataset from {self.config.data_dir}")
@@ -85,12 +91,13 @@ class StrokeDataset(Dataset):
             )
             assert config == raw_config, "Config mismatch"
 
-            # Load all params from single file (cheap - ~1 MB for 10k samples)
-            self.stroke_param_tensors = torch.load(
+            # Load all params from single file
+            loaded_params = torch.load(
                 self.config.data_dir / "params.pt",
-                map_location="cpu",
+                map_location=self.device,  # Load directly to target device
                 weights_only=True,
             )
+            self.stroke_param_tensors = loaded_params
 
             # Load ALL images into memory
             images_dir = self.config.data_dir / "images"
@@ -101,7 +108,8 @@ class StrokeDataset(Dataset):
                 with Image.open(image_path) as img:
                     image = img.convert(self.config.image_type).copy()
                 image_tensors.append(pil_to_tensor(image, self.config.image_type))
-            self.image_tensors = torch.stack(image_tensors)
+            # Stack on CPU first, then move to target device
+            self.image_tensors = torch.stack(image_tensors).to(self.device)
 
             logger.info(
                 f"Dataset loaded: {self.config.length} samples in memory "
@@ -119,17 +127,22 @@ class StrokeDataset(Dataset):
                 self.rng,
                 self.config.image_type,
             )
-            # Convert to CPU tensors and keep in memory
-            self.stroke_param_tensors = self.config.stroke.params_to_tensor(params).cpu()
-            self.image_tensors = torch.stack(
+            # Convert to tensors on target device
+            # Note: Always save to disk as CPU tensors for portability
+            param_tensor_cpu = self.config.stroke.params_to_tensor(params)
+            image_tensor_cpu = torch.stack(
                 [pil_to_tensor(img, self.config.image_type) for img in images]
-            ).cpu()
+            )
+            
+            # Move to target device for in-memory storage
+            self.stroke_param_tensors = param_tensor_cpu.to(self.device)
+            self.image_tensors = image_tensor_cpu.to(self.device)
 
-            # save dataset to disk for persistence
+            # save dataset to disk for persistence (always as CPU tensors)
             self.config.save(self.config.data_dir / "config.yaml")
             
             # Save all params as single file
-            torch.save(self.stroke_param_tensors, self.config.data_dir / "params.pt")
+            torch.save(param_tensor_cpu, self.config.data_dir / "params.pt")
             
             # Create images directory and save each image as PNG (compressed)
             images_dir = self.config.data_dir / "images"
