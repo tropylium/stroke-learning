@@ -7,10 +7,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
 import wandb
-from src.dataset.stroke_dataset import StrokeDataset, StrokeDatasetConfig
-from src.strokes.registry import get_stroke
-from src.strokes.stroke import Stroke
-from src.training.stroke_rendering import StrokeCNN, StrokeCNNConfig
+from src.training.stroke_rendering import setup_dataset, setup_model, setup_stroke
 from src.training.utils import (
     evaluate,
     get_image_channels,
@@ -18,94 +15,6 @@ from src.training.utils import (
     setup_output_dir,
     train_epoch,
 )
-
-
-def setup_stroke(config: DictConfig) -> Stroke:
-    """Setup stroke with config from Hydra composition."""
-    # get_stroke already handles instantiation from DictConfig
-    return get_stroke(config.stroke)
-
-
-def setup_dataset(
-    stroke: Stroke, config: DictConfig, logger: logging.Logger
-) -> StrokeDataset:
-    """Setup dataset with config from Hydra composition."""
-    dataset_config = StrokeDatasetConfig(
-        stroke=stroke,
-        data_dir=Path(config.dataset.data_dir),
-        length=config.dataset.length,
-        image_size=config.dataset.image_size,
-        image_type=config.dataset.image_type,
-        seed=config.dataset.seed,
-        recreate=config.dataset.recreate,
-    )
-    return StrokeDataset(dataset_config, logger=logger)
-
-
-def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:
-    """Setup model with config from Hydra composition."""
-    model_config = StrokeCNNConfig(
-        stroke_param_dim=stroke.param_dim(),
-        image_size=config.dataset.image_size,
-        image_channels=get_image_channels(config.dataset.image_type),
-        num_linear_layers=config.model.num_linear_layers,
-        transition_hidden_dim=config.model.transition_hidden_dim,
-        num_conv_blocks=config.model.num_conv_blocks,
-    )
-    return StrokeCNN(model_config)
-
-
-def load_checkpoint(
-    run_dir: Path,
-    checkpoint_name: str = "final_model.pt",
-    device: torch.device = torch.device("cpu"),
-):
-    """
-    Load config, stroke, and model from a training run checkpoint.
-
-    Useful for visualization notebooks and resuming training.
-
-    Args:
-        run_dir: Path to training run directory
-                 (e.g., output/stroke_rendering/2026-02-11--14-30-00_my_run/)
-        checkpoint_name: Name of checkpoint file (default: "final_model.pt")
-        device: Device to load model on
-
-    Returns:
-        Tuple of (config, stroke, model, checkpoint_dict)
-        - config: OmegaConf DictConfig from the run
-        - stroke: Instantiated Stroke object
-        - model: Model with loaded weights, on specified device, in eval mode
-        - checkpoint_dict: Full checkpoint dictionary (contains metadata like epoch, loss, etc.)
-
-    Example:
-        >>> run_dir = Path("output/stroke_rendering/2026-02-11--14-30-00_test")
-        >>> config, stroke, model, ckpt = load_checkpoint(run_dir, device=torch.device("cuda"))
-        >>> # Model is ready for inference or visualization
-    """
-    # Load config
-    config_path = run_dir / "config.yaml"
-    if not config_path.exists():
-        raise FileNotFoundError(f"Config not found at {config_path}")
-    config = OmegaConf.load(config_path)
-
-    # Setup stroke from config
-    stroke = setup_stroke(config.stroke)
-
-    # Setup model from config
-    model = setup_model(stroke, config)
-
-    # Load checkpoint
-    checkpoint_path = run_dir / checkpoint_name
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}")
-
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model = model.to(device)
-    model.eval()
-
-    return config, stroke, model, checkpoint
 
 
 @hydra.main(version_base=None, config_path="config", config_name="stroke_rendering")
