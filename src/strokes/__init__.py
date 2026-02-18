@@ -2,6 +2,7 @@ from .choice import Choice, ChoiceConfig, ChoiceParams
 from .circle import Circle, CircleConfig, CircleParams
 from .line import Line, LineConfig, LineParams
 from .rectangle import Rectangle, RectangleConfig, RectangleParams
+from .registry import get_stroke, get_stroke_class, to_config_dict
 from .stroke import Stroke, StrokeConfig, StrokeParams
 from .utils import drawsvg_to_pil, pil_to_tensor, tensor_to_pil
 
@@ -30,4 +31,7 @@ __all__ = [
     "drawsvg_to_pil",
     "pil_to_tensor",
     "tensor_to_pil",
+    "get_stroke_class",
+    "to_config_dict",
+    "get_stroke",
 ]

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import override
+from typing import Literal, override
 
 import drawsvg
 import torch
@@ -11,6 +11,7 @@ from .stroke import Stroke, StrokeConfig, StrokeParams
 class ChoiceConfig(StrokeConfig):
     """Configuration for choice stroke - selects between multiple stroke types."""
     
+    name: Literal["choice"] = "choice"
     strokes: list[str]  # List of stroke names to choose from (e.g., ["circle", "rectangle"])
     
     def __init__(self, strokes: list[str], **kwargs):

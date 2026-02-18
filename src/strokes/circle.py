@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import override
+from typing import Literal, override
 
 import drawsvg
 import torch
@@ -9,9 +9,9 @@ from .utils import to_rgb_hex
 
 
 class CircleConfig(StrokeConfig):
-    """Configuration for circle stroke generation (currently no config options)."""
-
-    pass
+    """Configuration for circle stroke generation."""
+    
+    name: Literal["circle"] = "circle"
 
 
 @dataclass

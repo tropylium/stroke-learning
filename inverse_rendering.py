@@ -1,111 +1,27 @@
 import logging
-from datetime import datetime
 from pathlib import Path
 
 import hydra
 import torch
-import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
+from torch.utils.data import DataLoader
 
 import wandb
-from src.strokes.registry import get_stroke
-from src.strokes.stroke import Stroke
-from src.training.inverse_rendering import (StrokeCNN, StrokeCNNConfig,
-                                            create_train_test_split,
-                                            generate_stroke_dataset)
+from src.training.inverse_rendering import (
+    evaluate,
+    setup_dataset,
+    setup_model,
+    setup_stroke,
+    train_epoch,
+)
+from src.training.utils import get_image_channels, setup_logging, setup_output_dir
 
-
-def setup_logging(output_dir: Path) -> None:
-    """Setup logging to file and console."""
-    log_file = output_dir / "training.log"
-
-    # Create formatter
-    formatter = logging.Formatter(
-        "%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
-    )
-
-    # File handler
-    file_handler = logging.FileHandler(log_file)
-    file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(formatter)
-
-    # Console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(formatter)
-
-    # Configure root logger
-    logger = logging.getLogger()
-    logger.setLevel(logging.INFO)
-    # Remove any existing handlers
-    logger.handlers.clear()
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
-
-
-def setup_stroke(config: DictConfig) -> Stroke:
-    """Setup stroke with config from Hydra composition."""
-    stroke_name = config.stroke.name
-    stroke_class = get_stroke(stroke_name)
-    stroke_config = stroke_class.ConfigClass(**config.stroke)
-    stroke = stroke_class(stroke_config)
-    return stroke
-
-
-def setup_output_dir(run_name: str = "") -> Path:
-    """
-    Create output directory with timestamp and optional name.
-    Format: output/inverse_rendering/{timestamp}_{name}
-    """
-    timestamp = datetime.now().strftime("%Y-%m-%d--%H-%M-%S")
-    name = run_name if run_name else "untitled"
-    dir_name = f"{timestamp}_{name}"
-    output_dir = Path("output/inverse_rendering") / dir_name
-    output_dir.mkdir(parents=True, exist_ok=True)
-    return output_dir
-
-
-def train_epoch(model, dataloader, optimizer, device):
-    """Train for one epoch."""
-    model.train()
-    total_loss = 0.0
-    num_batches = 0
-    
-    for stroke, image in dataloader:
-        optimizer.zero_grad()
-        # Inverse rendering: predict stroke params from image
-        output = model(image)
-        loss = F.mse_loss(output, stroke)
-        loss.backward()
-        optimizer.step()
-        
-        total_loss += loss.item()
-        num_batches += 1
-    
-    return total_loss / num_batches
-
-
-@torch.no_grad()
-def evaluate(model, dataloader, device):
-    """Evaluate on test set."""
-    model.eval()
-    total_loss = 0.0
-    num_batches = 0
-    
-    for stroke, image in dataloader:
-        # Inverse rendering: predict stroke params from image
-        output = model(image)
-        loss = F.mse_loss(output, stroke)
-        total_loss += loss.item()
-        num_batches += 1
-    
-    return total_loss / num_batches
 
 
 @hydra.main(version_base=None, config_path="config", config_name="inverse_rendering")
 def main(config: DictConfig) -> None:
     # Setup output directory
-    output_dir = setup_output_dir(config.get("name", ""))
+    output_dir = setup_output_dir("inverse_rendering", config.get("name", ""))
 
     # Setup logging
     setup_logging(output_dir)
@@ -119,70 +35,65 @@ def main(config: DictConfig) -> None:
         OmegaConf.save(config, f)
     logger.info(f"Config saved to {config_path}")
 
-    # Validate and set image_type
-    image_type = config.dataset.get("image_type", "RGB")
-    if image_type not in ["RGB", "RGBA"]:
-        raise ValueError(
-            f"dataset.image_type must be 'RGB' or 'RGBA', got {image_type}"
-        )
-
-    # Automatically set image_channels based on image_type
-    if image_type == "RGB":
-        image_channels = 3
-    else:  # RGBA
-        image_channels = 4
-
-    logger.info(f"Using image type: {image_type} ({image_channels} channels)")
-
     # Instantiate stroke with config from Hydra composition
     stroke = setup_stroke(config)
     logger.info(f"Using stroke: {config.stroke.name} with config: {stroke.config}")
 
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
-    rng = torch.Generator(device)
-    rng.manual_seed(config.seed)
     logger.info(f"Using device: {device}")
-    torch.set_default_device(device)
 
-    # Generate dataset
-    logger.info(f"Generating dataset for {config.stroke.name} strokes...")
-    total_size = config.dataset.train_size + config.dataset.test_size
-    params, images = generate_stroke_dataset(
-        stroke,
-        total_size,
-        config.dataset.canvas_size,
-        rng,
-        image_type=image_type,
-    )
-    logger.info(f"Generated {len(params)} samples with param_dim={stroke.param_dim()}")
+    # Automatically set image_channels based on image_type
+    image_type = config.dataset.image_type
+    image_channels = get_image_channels(image_type)
+    logger.info(f"Using image type: {image_type} ({image_channels} channels)")
 
-    # Create train/test split
-    train_dataloader, test_dataloader = create_train_test_split(
-        params,
-        images,
-        config.dataset.train_size,
-        config.training.batch_size,
-        image_type=image_type,
-        stroke=stroke,
-    )
-
+    # Create dataset using compositional config
     logger.info(
-        f"Train set: {config.dataset.train_size} samples, "
-        f"Test set: {total_size - config.dataset.train_size} samples"
+        f"Creating {config.dataset.name} dataset for {config.stroke.name} strokes..."
+    )
+    # Pass device to dataset for GPU storage if num_workers=0
+    dataset_device = device if config.training.num_workers == 0 else None
+    if dataset_device is not None:
+        logger.info(f"Storing dataset tensors on {dataset_device} (num_workers=0)")
+    full_dataset = setup_dataset(stroke, config, logger, device=dataset_device)
+
+    # Split into train/test
+    train_dataset = torch.utils.data.Subset(
+        full_dataset, range(config.training.train_size)
+    )
+    test_dataset = torch.utils.data.Subset(
+        full_dataset, range(config.training.train_size, config.dataset.length)
     )
 
-    # Initialize model (use automatically determined image_channels)
-    model_config = StrokeCNNConfig(
-        stroke_param_dim=stroke.param_dim(),
-        image_size=config.model.image_size,
-        image_channels=image_channels,
-        num_linear_layers=config.model.num_linear_layers,
-        transition_hidden_dim=config.model.transition_hidden_dim,
-        num_conv_blocks=config.model.num_conv_blocks,
-        use_residual_connections=config.model.use_residual_connections,
+    # Create dataloaders
+    # Note: pin_memory only if dataset is on CPU (dataset_device is None)
+    pin_memory = (dataset_device is None) and (device.type == "cuda")
+    train_dataloader = DataLoader(
+        train_dataset, 
+        batch_size=config.training.batch_size,
+        num_workers=config.training.num_workers,
+        shuffle=True,
+        pin_memory=pin_memory,
     )
-    model = StrokeCNN(model_config)
+    test_dataloader = DataLoader(
+        test_dataset, 
+        batch_size=config.training.batch_size,
+        num_workers=config.training.num_workers,
+        pin_memory=pin_memory,
+    )
+
+    param_dim = stroke.param_dim()
+    logger.info(
+        f"Dataset created with {config.dataset.length} samples, param_dim={param_dim}"
+    )
+    logger.info(
+        f"Train set: {config.training.train_size} samples, "
+        f"Test set: {config.training.test_size} samples"
+    )
+
+    # Initialize model
+    model = setup_model(stroke, config)
     model = model.to(device)
 
     # Log model architecture for sanity check
@@ -196,7 +107,7 @@ def main(config: DictConfig) -> None:
         f"Final channels: {model.final_channels}, Final spatial size: {model.final_spatial_size}x{model.final_spatial_size}"
     )
     logger.info(
-        f"Input size: {image_channels}x{config.model.image_size}x{config.model.image_size}"
+        f"Input size: {image_channels}x{config.dataset.image_size}x{config.dataset.image_size}"
     )
     logger.info("=" * 80 + "\n")
 
@@ -207,32 +118,37 @@ def main(config: DictConfig) -> None:
     )
 
     # Initialize WandB (after all initialization is complete to avoid logging failed runs)
-    logger.info("Initializing WandB...")
-    wandb_run_name = (
-        config.wandb.name if config.wandb.name else config.get("name", None)
-    )
-    wandb_run_name = (
-        wandb_run_name if wandb_run_name else None
-    )  # Convert empty string to None
+    wandb_disabled = config.wandb.get("disabled", False)
+    if wandb_disabled:
+        logger.info("WandB logging is disabled")
+        wandb.init(mode="disabled")
+    else:
+        logger.info("Initializing WandB...")
+        wandb_run_name = (
+            config.wandb.name if config.wandb.name else config.get("name", None)
+        )
+        wandb_run_name = (
+            wandb_run_name if wandb_run_name else None
+        )  # Convert empty string to None
 
-    wandb.init(
-        project=config.wandb.project,
-        entity=config.wandb.entity,
-        name=wandb_run_name,
-        tags=config.wandb.tags,
-        config=OmegaConf.to_container(config, resolve=True),
-    )
+        wandb.init(
+            project=config.wandb.project,
+            entity=config.wandb.entity,
+            name=wandb_run_name,
+            tags=config.wandb.tags,
+            config=OmegaConf.to_container(config, resolve=True),
+        )
 
-    # Log model metadata to WandB
-    total_params = sum(p.numel() for p in model.parameters())
-    wandb.log(
-        {
-            "model/total_parameters": total_params,
-            "model/final_channels": model.final_channels,
-            "model/final_spatial_size": model.final_spatial_size,
-        },
-        step=0,
-    )
+        # Log model metadata to WandB
+        total_params = sum(p.numel() for p in model.parameters())
+        wandb.log(
+            {
+                "model/total_parameters": total_params,
+                "model/final_channels": model.final_channels,
+                "model/final_spatial_size": model.final_spatial_size,
+            },
+            step=0,
+        )
 
     # Training loop
     logger.info(f"Starting training for {config.training.epochs} epochs...")

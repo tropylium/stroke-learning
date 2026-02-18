@@ -1,22 +1,13 @@
 # Stroke Rendering Training Configuration
 defaults:
   - stroke: rectangle
+  - dataset: stroke_dataset
   - _self_
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
-
-# Random seed for reproducibility
-seed: 42
-
-# Dataset generation parameters
-dataset:
-  test_size: 1000
-  train_size: 9000
-  canvas_size: 128
-  image_type: "RGBA"  # "RGB" (3 channels, dark background) or "RGBA" (4 channels, transparent background)
 
 # Training hyperparameters
 training:
@@ -25,18 +16,21 @@ training:
   learning_rate: 0.01
   # Loss function
   loss: "mse"  # Mean Squared Error
+  # Dataset splits
+  train_size: 8000
+  test_size: 2000
+  # DataLoader workers (0 = single process, allows GPU dataset storage for faster training)
+  num_workers: 0
   
-# Model architecture parameters (fixed for this CNN)
+# Model architecture parameters
 model:
-  stroke_param_dim: null  # Set automatically based on stroke type
-  image_size: 128
-  image_channels: 3  # NOTE: This is ignored - channels are determined by dataset.image_type (RGB=3, RGBA=4)
   num_linear_layers: 4
   transition_hidden_dim: 4096
   num_conv_blocks: 3
 
 # WandB configuration
 wandb:
+  disabled: false  # Set to true to disable WandB logging (useful for quick testing)
   project: "stroke-learning|stroke-rendering"
   entity: null  # Set to your wandb username/team or leave null
   name: null  # Run name in WandB UI (auto-generated if null)

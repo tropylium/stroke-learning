@@ -1,22 +1,13 @@
 # Inverse Rendering Training Configuration
 defaults:
   - stroke: rectangle
+  - dataset: stroke_dataset
   - _self_
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
-
-# Random seed for reproducibility
-seed: 42
-
-# Dataset generation parameters
-dataset:
-  test_size: 1000
-  train_size: 9000
-  canvas_size: 128
-  image_type: "RGBA"  # "RGB" (3 channels, dark background) or "RGBA" (4 channels, transparent background)
 
 # Training hyperparameters
 training:
@@ -25,6 +16,11 @@ training:
   learning_rate: 0.001  # Lower LR for inverse problem
   # Loss function
   loss: "mse"  # Mean Squared Error on stroke parameters
+  # Dataset splits
+  train_size: 9000
+  test_size: 1000
+  # DataLoader workers (0 = single process, allows GPU dataset storage for faster training)
+  num_workers: 0
   
 # Model architecture parameters
 model:
@@ -38,6 +34,7 @@ model:
 
 # WandB configuration
 wandb:
+  disabled: false  # Set to true to disable WandB logging (useful for quick testing)
   project: "stroke-learning|inverse-rendering"
   entity: null  # Set to your wandb username/team or leave null
   name: null  # Run name in WandB UI (auto-generated if null)

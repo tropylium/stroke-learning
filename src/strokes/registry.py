@@ -1,6 +1,8 @@
+"""Registry for dynamic stroke loading."""
+
 from typing import Type
 
-"""Registry for dynamic stroke loading."""
+from omegaconf import DictConfig
 
 from .circle import Circle, CircleConfig, CircleParams
 from .line import Line, LineConfig, LineParams
@@ -15,7 +17,7 @@ REGISTRY: dict[str, Type[Stroke]] = {
 }
 
 
-def get_stroke(stroke_name: str) -> Type[Stroke]:
+def get_stroke_class(stroke_name: str) -> Type[Stroke]:
     """
     Get a stroke class by name.
 
@@ -29,7 +31,7 @@ def get_stroke(stroke_name: str) -> Type[Stroke]:
         ValueError: If stroke_name is not recognized
 
     Example:
-        stroke_class = get_stroke("circle")
+        stroke_class = get_stroke_class("circle")
         config = CircleConfig()
         stroke = stroke_class(config)
         params = stroke.generate(N=10)
@@ -49,6 +51,16 @@ def get_stroke(stroke_name: str) -> Type[Stroke]:
         )
 
     return REGISTRY[stroke_name]
+
+
+def get_stroke(config: DictConfig) -> Stroke:
+    stroke_class = get_stroke_class(config.name)
+    stroke_config = stroke_class.ConfigClass(**config)
+    return stroke_class(stroke_config)
+
+
+def to_config_dict(stroke: Stroke) -> DictConfig:
+    return stroke.config.model_dump()
 
 
 __all__ = ["get_stroke"]

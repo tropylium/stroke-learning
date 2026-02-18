@@ -1,11 +1,22 @@
 """Inverse rendering training module."""
 
 from .cnn import StrokeCNN, StrokeCNNConfig
-from .dataset import create_train_test_split, generate_stroke_dataset
+from .setup import (
+    evaluate,
+    load_checkpoint,
+    setup_dataset,
+    setup_model,
+    setup_stroke,
+    train_epoch,
+)
 
 __all__ = [
     "StrokeCNN",
     "StrokeCNNConfig",
-    "generate_stroke_dataset",
-    "create_train_test_split",
+    "setup_stroke",
+    "setup_dataset",
+    "setup_model",
+    "load_checkpoint",
+    "train_epoch",
+    "evaluate",
 ]
