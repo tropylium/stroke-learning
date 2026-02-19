@@ -1,0 +1,26 @@
+# ExampleLearningDataset configuration
+name: example_learning
+
+# Underlying stroke datasets (currently exactly one supported)
+# Each entry is a full StrokeDatasetConfig — generation and disk persistence
+# are handled automatically by StrokeDataset on first run.
+stroke_datasets:
+  - name: stroke
+    stroke:
+      name: circle
+    data_dir: "data/stroke_datasets/circle"
+    length: 10000
+    seed: 42
+    image_size: 128
+    image_type: RGBA
+    recreate: false
+
+# Number of example (image, params) pairs per data point (n-1 context window)
+num_examples: 4
+
+# Total number of data points this dataset can yield
+# Should be >= training.train_size + training.test_size
+length: 50000
+
+# Random seed for reproducible sampling
+seed: 42
