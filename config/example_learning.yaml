@@ -1,0 +1,51 @@
+# Example Learning Training Configuration
+defaults:
+  - dataset: example_learning_dataset
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Optional run name (used in output directory: {timestamp}_{name})
+name: ""
+
+# Training hyperparameters
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.0001
+  # Dataset splits (must sum to <= dataset.length)
+  train_size: 45000
+  test_size: 5000
+  # Must be 0: ExampleLearningDataset uses a shared RNG, incompatible with multiprocessing
+  num_workers: 0
+
+# Model architecture parameters
+model:
+  embedding_dim: 256
+  num_conv_layers: 3
+  num_attention_heads: 8
+  num_transformer_layers: 4
+  feedforward_dim: 1024
+  dropout: 0.1
+
+# WandB configuration
+wandb:
+  disabled: false
+  project: "stroke-learning|example-learning"
+  entity: null
+  name: null
+  tags: []
+  log_interval: 1
+  test_interval: 10
+  save_model: false
+
+# Device configuration
+device: "cuda"
+
+# Hydra configuration
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
