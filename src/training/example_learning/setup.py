@@ -33,16 +33,19 @@ def setup_dataset(
     """
     stroke_datasets = []
     for sd_cfg in config.dataset.stroke_datasets:
-        stroke_dataset_config = StrokeDatasetConfig(
+        input_config = StrokeDatasetConfig(
             stroke=get_stroke(sd_cfg.stroke),
-            data_dir=Path(sd_cfg.data_dir),
+            save_dir=Path(sd_cfg.save_dir),
             length=sd_cfg.length,
             seed=sd_cfg.seed,
             image_size=sd_cfg.image_size,
             image_type=sd_cfg.image_type,
-            recreate=sd_cfg.get("recreate", False),
         )
-        stroke_datasets.append(StrokeDataset(stroke_dataset_config, logger=logger, device=device))
+        stroke_datasets.append(
+            StrokeDataset.load_from_dir(
+                Path(sd_cfg.save_dir), logger=logger, device=device, input_config=input_config
+            )
+        )
 
     dataset_config = ExampleLearningDatasetConfig(
         stroke_datasets=stroke_datasets,
