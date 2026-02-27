@@ -30,16 +30,17 @@ def setup_dataset(
         device: Device to store tensors on. If None, uses CPU. Pass GPU device to avoid
                 transfer overhead during training (only if num_workers=0 in DataLoader).
     """
-    dataset_config = StrokeDatasetConfig(
+    input_config = StrokeDatasetConfig(
         stroke=stroke,
-        data_dir=Path(config.dataset.data_dir),
+        save_dir=Path(config.dataset.save_dir),
         length=config.dataset.length,
         image_size=config.dataset.image_size,
         image_type=config.dataset.image_type,
         seed=config.dataset.seed,
-        recreate=config.dataset.get("recreate", False),
     )
-    return StrokeDataset(dataset_config, logger=logger, device=device)
+    return StrokeDataset.load_from_dir(
+        Path(config.dataset.save_dir), logger=logger, device=device, input_config=input_config
+    )
 
 
 def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:

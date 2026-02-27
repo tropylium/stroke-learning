@@ -25,12 +25,6 @@ def main(config: DictConfig) -> None:
 
     logger.info(f"Output directory: {output_dir}")
 
-    # Save config
-    config_path = output_dir / "config.yaml"
-    with open(config_path, "w") as f:
-        OmegaConf.save(config, f)
-    logger.info(f"Config saved to {config_path}")
-
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
@@ -43,6 +37,15 @@ def main(config: DictConfig) -> None:
     if dataset_device is not None:
         logger.info(f"Storing underlying StrokeDataset tensors on {dataset_device}")
     full_dataset = setup_dataset(config, logger, device=dataset_device)
+
+    # Save config enriched with full stroke dataset metadata loaded from disk
+    config_path = output_dir / "config.yaml"
+    config_dict = OmegaConf.to_container(config, resolve=True)
+    for i, sd in enumerate(full_dataset.config.stroke_datasets):
+        config_dict["dataset"]["stroke_datasets"][i].update(sd.config.to_dict())
+    with open(config_path, "w") as f:
+        OmegaConf.save(OmegaConf.create(config_dict), f)
+    logger.info(f"Config saved to {config_path}")
 
     train_size = config.training.train_size
     test_size = config.training.test_size

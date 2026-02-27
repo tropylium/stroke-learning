@@ -8,7 +8,7 @@ stroke:
 
 # Dataset directory (relative to workspace root or absolute path)
 # Each dataset gets its own directory with config.yaml, params.pt, and images/
-data_dir: "data/stroke_datasets/${stroke.name}"
+save_dir: "data/${stroke.name}"
 
 # Number of samples in the dataset
 length: 10000
@@ -22,6 +22,3 @@ image_size: 128
 # Image format: "RGBA" (4 channels with alpha) or "RGB" (3 channels)
 # RGBA is recommended for strokes with transparency
 image_type: "RGBA"
-
-# Recreate dataset, overriding existing dataset if it exists
-recreate: false

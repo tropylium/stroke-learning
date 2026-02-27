@@ -1,0 +1,15 @@
+defaults:
+  - dataset/stroke_dataset@_global_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+  - _self_
+
+# Overwrite existing dataset if it already exists
+overwrite: false
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false

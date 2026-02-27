@@ -16,3 +16,7 @@ wheels/
 output/
 scratch/
 wandb/
+
+# Data
+data
+data/

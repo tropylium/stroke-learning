@@ -5,15 +5,13 @@ name: example_learning
 # Each entry is a full StrokeDatasetConfig — generation and disk persistence
 # are handled automatically by StrokeDataset on first run.
 stroke_datasets:
-  - name: stroke
-    stroke:
+  - stroke:
       name: circle
-    data_dir: "data/stroke_datasets/circle"
+    save_dir: "data/stroke/circle"
     length: 10000
     seed: 42
     image_size: 128
     image_type: RGBA
-    recreate: false
 
 # Number of example (image, params) pairs per data point (n-1 context window)
 num_examples: 4
