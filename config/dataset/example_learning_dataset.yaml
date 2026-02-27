@@ -7,7 +7,7 @@ name: example_learning
 stroke_datasets:
   - stroke:
       name: circle
-    save_dir: "data/stroke_datasets/circle"
+    save_dir: "data/stroke/circle"
     length: 10000
     seed: 42
     image_size: 128

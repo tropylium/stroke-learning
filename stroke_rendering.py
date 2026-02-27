@@ -28,12 +28,6 @@ def main(config: DictConfig) -> None:
 
     logger.info(f"Output directory: {output_dir}")
 
-    # Save config to output directory
-    config_path = output_dir / "config.yaml"
-    with open(config_path, "w") as f:
-        OmegaConf.save(config, f)
-    logger.info(f"Config saved to {config_path}")
-
     # Instantiate stroke with config from Hydra composition
     stroke = setup_stroke(config)
     logger.info(f"Using stroke: {config.stroke.name} with config: {stroke.config}")
@@ -56,6 +50,14 @@ def main(config: DictConfig) -> None:
     if dataset_device is not None:
         logger.info(f"Storing dataset tensors on {dataset_device} (num_workers=0)")
     full_dataset = setup_dataset(stroke, config, logger, device=dataset_device)
+
+    # Save config enriched with full dataset metadata loaded from disk
+    config_path = output_dir / "config.yaml"
+    config_dict = OmegaConf.to_container(config, resolve=True)
+    config_dict["dataset"].update(full_dataset.config.to_dict())
+    with open(config_path, "w") as f:
+        OmegaConf.save(OmegaConf.create(config_dict), f)
+    logger.info(f"Config saved to {config_path}")
 
     # Split into train/test
     train_dataset = torch.utils.data.Subset(

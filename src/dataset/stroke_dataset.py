@@ -32,12 +32,16 @@ class StrokeDatasetConfig(BaseModel):
 
         return cls(**config)
 
+    def to_dict(self) -> dict:
+        """Return a plain serializable dict (suitable for OmegaConf / YAML)."""
+        d = self.model_dump()
+        d["save_dir"] = str(self.save_dir)
+        d["stroke"] = to_config_dict(self.stroke)
+        return d
+
     def save(self, config_path: Path) -> None:
         with open(config_path, "w") as f:
-            config = self.model_dump()
-            config["save_dir"] = str(self.save_dir)
-            config["stroke"] = to_config_dict(self.stroke)
-            yaml.dump(config, f)
+            yaml.dump(self.to_dict(), f)
 
 
 class StrokeDataset(Dataset):

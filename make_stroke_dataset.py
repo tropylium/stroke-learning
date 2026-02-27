@@ -12,7 +12,7 @@ from src.strokes import get_stroke
 class MakeStrokeDatasetConfig(StrokeDatasetConfig):
     overwrite: bool = False
 
-@hydra.main(version_base=None, config_path="config/dataset", config_name="stroke_dataset")
+@hydra.main(version_base=None, config_path="config", config_name="make_stroke_dataset")
 def main(raw_config: DictConfig) -> None:
     config = MakeStrokeDatasetConfig(
         save_dir=Path(raw_config.save_dir),
