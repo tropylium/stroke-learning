@@ -17,7 +17,6 @@ from src.training.inverse_rendering import (
 from src.training.utils import get_image_channels, setup_logging, setup_output_dir
 
 
-
 @hydra.main(version_base=None, config_path="config", config_name="inverse_rendering")
 def main(config: DictConfig) -> None:
     # Setup output directory
@@ -155,7 +154,7 @@ def main(config: DictConfig) -> None:
     # Training loop
     logger.info(f"Starting training for {config.training.epochs} epochs...")
     for epoch in range(config.training.epochs):
-        train_loss = train_epoch(model, train_dataloader, optimizer, device)
+        train_loss = train_epoch(model, stroke, train_dataloader, optimizer, device)
         scheduler.step()
 
         # Log training loss
@@ -167,7 +166,7 @@ def main(config: DictConfig) -> None:
 
         # Evaluate on test set
         if epoch % config.wandb.test_interval == 0:
-            test_loss = evaluate(model, test_dataloader, device)
+            test_loss = evaluate(model, stroke, test_dataloader, device)
             wandb.log({"test_loss": test_loss}, step=epoch)
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
@@ -175,7 +174,7 @@ def main(config: DictConfig) -> None:
 
     # Final evaluation
     logger.info("Running final evaluation...")
-    final_test_loss = evaluate(model, test_dataloader, device)
+    final_test_loss = evaluate(model, stroke, test_dataloader, device)
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final Test Loss: {final_test_loss:.6f}")
 

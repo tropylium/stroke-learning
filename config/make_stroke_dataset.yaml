@@ -1,5 +1,6 @@
 defaults:
   - dataset/stroke_dataset@_global_
+  - stroke: circle
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
   - _self_

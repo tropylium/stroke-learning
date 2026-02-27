@@ -37,6 +37,7 @@ def main(config: DictConfig) -> None:
     if dataset_device is not None:
         logger.info(f"Storing underlying StrokeDataset tensors on {dataset_device}")
     full_dataset = setup_dataset(config, logger, device=dataset_device)
+    stroke = full_dataset.config.stroke_datasets[0].config.stroke
 
     # Save config enriched with full stroke dataset metadata loaded from disk
     config_path = output_dir / "config.yaml"
@@ -127,7 +128,7 @@ def main(config: DictConfig) -> None:
     # Training loop
     logger.info(f"Starting training for {config.training.epochs} epochs...")
     for epoch in range(config.training.epochs):
-        train_loss = train_epoch(model, train_dataloader, optimizer, device)
+        train_loss = train_epoch(model, stroke, train_dataloader, optimizer, device)
         scheduler.step()
 
         if epoch % config.wandb.log_interval == 0:
@@ -137,7 +138,7 @@ def main(config: DictConfig) -> None:
             )
 
         if epoch % config.wandb.test_interval == 0:
-            test_loss = evaluate(model, test_dataloader, device)
+            test_loss = evaluate(model, stroke, test_dataloader, device)
             wandb.log({"test_loss": test_loss}, step=epoch)
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
@@ -145,7 +146,7 @@ def main(config: DictConfig) -> None:
 
     # Final evaluation
     logger.info("Running final evaluation...")
-    final_test_loss = evaluate(model, test_dataloader, device)
+    final_test_loss = evaluate(model, stroke, test_dataloader, device)
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final Test Loss: {final_test_loss:.6f}")
 

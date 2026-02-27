@@ -4,16 +4,18 @@ from typing import Type
 
 from omegaconf import DictConfig
 
-from .circle import Circle, CircleConfig, CircleParams
-from .line import Line, LineConfig, LineParams
-from .rectangle import Rectangle, RectangleConfig, RectangleParams
+from .circle import Circle
+from .line import Line
+from .rectangle import Rectangle
 from .stroke import Stroke
+from .triangle import Triangle
 
 # Registry mapping stroke names to their stroke classes
 REGISTRY: dict[str, Type[Stroke]] = {
     "circle": Circle,
     "rectangle": Rectangle,
     "line": Line,
+    "triangle": Triangle,
 }
 
 

@@ -62,47 +62,53 @@ def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:
     return StrokeCNN(model_config)
 
 
-def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
+def train_epoch(
+    model, stroke: Stroke, dataloader, optimizer, device, loss_fn=F.mse_loss
+):
     """
     Train model for one epoch (inverse rendering).
-    
+
     Note: For inverse rendering, dataset returns (params, image) but we need
     to predict params FROM images, so we swap them.
-    
+
     Args:
         model: PyTorch model
+        stroke: Stroke instance
         dataloader: Training dataloader
         optimizer: Optimizer
         device: Device (cpu or cuda)
         loss_fn: Loss function (default: MSE)
-    
+
     Returns:
         Average loss for the epoch
     """
     model.train()
     total_loss = 0.0
     num_batches = 0
-    
+
     for params, images in dataloader:
         # Move data to device
         images = images.to(device)
         params = params.to(device)
-        
+
         optimizer.zero_grad()
         # Inverse rendering: predict params from images
         predicted_params = model(images)
-        loss = loss_fn(predicted_params, params)
+        loss = loss_fn(
+            stroke.canonical_representation(predicted_params),
+            stroke.canonical_representation(params),
+        )
         loss.backward()
         optimizer.step()
-        
+
         total_loss += loss.item()
         num_batches += 1
-    
+
     return total_loss / num_batches
 
 
 @torch.no_grad()
-def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
+def evaluate(model, stroke: Stroke, dataloader, device, loss_fn=F.mse_loss):
     """
     Evaluate model on test set (inverse rendering).
     
@@ -121,18 +127,21 @@ def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
     model.eval()
     total_loss = 0.0
     num_batches = 0
-    
+
     for params, images in dataloader:
         # Move data to device
         images = images.to(device)
         params = params.to(device)
-        
+
         # Inverse rendering: predict params from images
         predicted_params = model(images)
-        loss = loss_fn(predicted_params, params)
+        loss = loss_fn(
+            stroke.canonical_representation(predicted_params),
+            stroke.canonical_representation(params),
+        )
         total_loss += loss.item()
         num_batches += 1
-    
+
     return total_loss / num_batches
 
 

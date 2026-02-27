@@ -79,19 +79,16 @@ class Circle(Stroke[CircleConfig, CircleParams]):
         return drawing
 
     @override
-    def params_to_tensor(self, params: list[CircleParams]) -> torch.Tensor:
-        return torch.stack(
-            [torch.tensor([p.center_x, p.center_y, p.radius, *p.color]) for p in params]
+    def single_param_to_tensor(self, param: CircleParams) -> torch.Tensor:
+        return torch.tensor(
+            [param.center_x, param.center_y, param.radius, *param.color]
         )
 
     @override
-    def tensor_to_params(self, tensor: torch.Tensor) -> list[CircleParams]:
-        return [
-            CircleParams(
-                tensor[i, 0].item(),
-                tensor[i, 1].item(),
-                tensor[i, 2].item(),
-                tuple(tensor[i, 3:6].tolist()),
-            )
-            for i in range(tensor.shape[0])
-        ]
+    def single_tensor_to_param(self, tensor: torch.Tensor) -> CircleParams:
+        return CircleParams(
+            center_x=tensor[0].item(),
+            center_y=tensor[1].item(),
+            radius=tensor[2].item(),
+            color=tuple(tensor[3:6].tolist()),
+        )

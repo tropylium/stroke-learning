@@ -125,3 +125,7 @@ def nice_image_border(ax: plt.Axes):
 
 def to_rgb_hex(color: tuple[float, float, float]) -> str:
     return f"rgb({int(256*color[0])}, {int(256*color[1])}, {int(256*color[2])})"
+
+
+def flatten_list(list: list[list[T]]) -> list[T]:
+    return [item for sublist in list for item in sublist]
