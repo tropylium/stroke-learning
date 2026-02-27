@@ -1,14 +1,14 @@
 import logging
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 from omegaconf import DictConfig
-from PIL import Image
 from pydantic import BaseModel
 from torch.utils.data import Dataset
 
-from src.strokes import Stroke, get_stroke, pil_to_tensor, to_config_dict
+from src.strokes import Stroke, get_stroke, to_config_dict
 from src.training.utils import get_image_channels
 
 from .utils import generate_params_image_pairs
@@ -55,13 +55,11 @@ class StrokeDataset(Dataset):
         save_dir/
         ├── config.yaml       # Dataset configuration
         ├── params.pt         # All stroke parameters (N, param_dim)
-        └── images/           # All images as PNGs (for storage efficiency)
-            ├── 00000000.png
-            └── ...
+        └── images.npz        # All images as numpy array (for storage efficiency)
     """
     CONFIG_FILE = "config.yaml"
     PARAMS_FILE = "params.pt"
-    IMAGES_DIR = "images"
+    IMAGES_FILE = "images.npz"
 
     @classmethod
     def load_from_dir(
@@ -124,14 +122,21 @@ class StrokeDataset(Dataset):
         # Save all params as single file
         torch.save(param_tensor_cpu, save_dir / cls.PARAMS_FILE)
 
-        # Create images directory and save each image as PNG (compressed)
-        images_dir = save_dir / cls.IMAGES_DIR
-        images_dir.mkdir(exist_ok=True)
+        # Convert PIL images to numpy array
+        images_np = np.stack([np.array(img) for img in images])
+        expected_shape = (
+            len(images),
+            config.image_size,
+            config.image_size,
+            get_image_channels(config.image_type),
+        )
+        assert (
+            images_np.shape == expected_shape
+        ), f"Expected images shape {expected_shape}, got {images_np.shape}"
+        assert images_np.dtype == np.uint8
 
-        logger.info(f"Saving {len(params)} images to disk...")
-        for i in range(len(params)):
-            image_path = images_dir / f"{i:08d}.png"
-            images[i].save(image_path)
+        # Save all images as numpy array
+        np.savez_compressed(save_dir / cls.IMAGES_FILE, images=images_np)
 
         logger.info(f"Dataset saved to {save_dir}")
 
@@ -167,29 +172,23 @@ class StrokeDataset(Dataset):
             f"got {self.stroke_param_tensors.shape}"
         )
 
-        # Load ALL images into memory
-        images_dir = self.config.save_dir / self.IMAGES_DIR
-        logger.info(f"Loading {self.config.length} images into memory...")
-        image_tensors = []
-        for i in range(self.config.length):
-            image_path = images_dir / f"{i:08d}.png"
-            with Image.open(image_path) as img:
-                image = img.convert(self.config.image_type).copy()
-            image_tensors.append(pil_to_tensor(image, self.config.image_type))
-        # Stack on CPU first, then move to target device
-        self.image_tensors = torch.stack(image_tensors).to(self.device)
-
         expected_channels = get_image_channels(self.config.image_type)
-        assert self.image_tensors.shape == (
+        expected_shape_np = (
             self.config.length,
+            self.config.image_size,
+            self.config.image_size,
             expected_channels,
-            self.config.image_size,
-            self.config.image_size,
-        ), (
-            f"Expected images shape ({self.config.length}, {expected_channels}, "
-            f"{self.config.image_size}, {self.config.image_size}), "
-            f"got {self.image_tensors.shape}"
         )
+
+        # Load ALL images into memory
+        images_np = np.load(self.config.save_dir / self.IMAGES_FILE)["images"]
+        assert (
+            images_np.shape == expected_shape_np
+        ), f"Expected images shape {expected_shape_np}, got {images_np.shape}"
+        assert images_np.dtype == np.uint8
+
+        image_tensors = torch.from_numpy(images_np).permute(0, 3, 1, 2).to(self.device)
+        self.image_tensors = image_tensors.float() / 255.0
 
         logger.info(
             f"Dataset loaded: {self.config.length} samples in memory "

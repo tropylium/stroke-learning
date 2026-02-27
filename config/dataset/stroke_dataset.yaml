@@ -8,7 +8,7 @@ stroke:
 
 # Dataset directory (relative to workspace root or absolute path)
 # Each dataset gets its own directory with config.yaml, params.pt, and images/
-save_dir: "data/stroke/${stroke.name}"
+save_dir: "data/${stroke.name}"
 
 # Number of samples in the dataset
 length: 10000
