@@ -88,9 +88,15 @@ class Stroke(ABC, Generic[TStrokeConfig, TStrokeParams]):
         pass
 
     @abstractmethod
+    def single_param_to_tensor(self, param: TStrokeParams) -> torch.Tensor:
+        """
+        Convert a single stroke parameter to a 1D tensor of shape (param_dim,).
+        """
+        pass
+
     def params_to_tensor(self, params: list[TStrokeParams]) -> torch.Tensor:
         """
-        Convert a list of stroke parameters to a tensor.
+        Convert a batch of stroke parameters to a 2D tensor.
 
         Args:
             params: List of stroke parameters
@@ -98,9 +104,15 @@ class Stroke(ABC, Generic[TStrokeConfig, TStrokeParams]):
         Returns:
             Tensor of shape (N, param_dim) containing the stroke parameters
         """
-        pass
+        return torch.stack([self.single_param_to_tensor(param) for param in params])
 
     @abstractmethod
+    def single_tensor_to_param(self, tensor: torch.Tensor) -> TStrokeParams:
+        """
+        Convert a single tensor to a stroke parameter.
+        """
+        pass
+
     def tensor_to_params(self, tensor: torch.Tensor) -> list[TStrokeParams]:
         """
         Convert a tensor to a list of stroke parameters.
@@ -108,9 +120,18 @@ class Stroke(ABC, Generic[TStrokeConfig, TStrokeParams]):
         Args:
             tensor: Tensor of shape (N, param_dim) containing the stroke parameters
         """
-        pass
+        return [self.single_tensor_to_param(tensor[i]) for i in range(tensor.shape[0])]
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Stroke):
             return False
         return self.config == other.config
+
+    def canonical_representation(self, params: torch.Tensor) -> torch.Tensor:
+        """
+        Convert a tensor of stroke parameters to a canonical representation.
+        This is useful for strokes that have multiple equally valid parameters that produce the same output, for example by symmetry.
+
+        This operation should be differentiable through Pytorch to enable training based on comparing predicted and target parameters.
+        """
+        return params

@@ -81,7 +81,7 @@ def setup_model(config: DictConfig, param_dim: int) -> NaiveTransformer:
     return NaiveTransformer(model_config)
 
 
-def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
+def train_epoch(model, stroke, dataloader, optimizer, device, loss_fn=F.mse_loss):
     """Train model for one epoch (example learning).
 
     Dataset yields (example_images, example_params, query_image, query_params).
@@ -90,6 +90,7 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
 
     Args:
         model: NaiveTransformer
+        stroke: Stroke instance (used for canonical representation of params)
         dataloader: Training dataloader
         optimizer: Optimizer
         device: Training device
@@ -113,7 +114,10 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
 
         optimizer.zero_grad()
         predicted_params = model(images, example_params)
-        loss = loss_fn(predicted_params, query_params)
+        loss = loss_fn(
+            stroke.to_canonical_representation(predicted_params),
+            stroke.to_canonical_representation(query_params),
+        )
         loss.backward()
         optimizer.step()
 
@@ -124,11 +128,12 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
 
 
 @torch.no_grad()
-def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
+def evaluate(model, stroke, dataloader, device, loss_fn=F.mse_loss):
     """Evaluate model on a dataset (example learning).
 
     Args:
         model: NaiveTransformer
+        stroke: Stroke instance (used for canonical representation of params)
         dataloader: Evaluation dataloader
         device: Training device
         loss_fn: Loss function (default: MSE)
@@ -148,7 +153,10 @@ def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
 
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
         predicted_params = model(images, example_params)
-        loss = loss_fn(predicted_params, query_params)
+        loss = loss_fn(
+            stroke.to_canonical_representation(predicted_params),
+            stroke.to_canonical_representation(query_params),
+        )
 
         total_loss += loss.item()
         num_batches += 1

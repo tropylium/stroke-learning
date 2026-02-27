@@ -97,29 +97,41 @@ class Line(Stroke[LineConfig, LineParams]):
             ey=canvas_size * param.end_point[1],
             stroke=to_rgb_hex(param.stroke_color),
             stroke_width=canvas_size * param.stroke_width,
+            stroke_linecap="round",
         )
         drawing.append(line)
         return drawing
 
     @override
-    def params_to_tensor(self, params: list[LineParams]) -> torch.Tensor:
-        return torch.stack(
+    def single_param_to_tensor(self, param: LineParams) -> torch.Tensor:
+        return torch.tensor(
             [
-                torch.tensor(
-                    [*p.start_point, *p.end_point, *p.stroke_color, p.stroke_width]
-                )
-                for p in params
+                *param.start_point,
+                *param.end_point,
+                *param.stroke_color,
+                param.stroke_width,
             ]
         )
 
     @override
-    def tensor_to_params(self, tensor: torch.Tensor) -> list[LineParams]:
-        return [
-            LineParams(
-                start_point=tuple(tensor[i, 0:2].tolist()),
-                end_point=tuple(tensor[i, 2:4].tolist()),
-                stroke_color=tuple(tensor[i, 4:7].tolist()),
-                stroke_width=tensor[i, 7].item(),
-            )
-            for i in range(tensor.shape[0])
-        ]
+    def single_tensor_to_param(self, tensor: torch.Tensor) -> LineParams:
+        return LineParams(
+            start_point=tuple(tensor[0:2].tolist()),
+            end_point=tuple(tensor[2:4].tolist()),
+            stroke_color=tuple(tensor[4:7].tolist()),
+            stroke_width=tensor[7].item(),
+        )
+
+    @override
+    def canonical_representation(self, params: torch.Tensor) -> torch.Tensor:
+        start_xy = params[:, 0:2]
+        end_xy = params[:, 2:4]
+        rest = params[:, 4:]
+
+        # Canonical form: start_x <= end_x (start point always on the left).
+        # torch.where is differentiable — gradients flow through the selected branch.
+        should_swap = (params[:, 0] > params[:, 2]).unsqueeze(1)  # (N, 1)
+        canonical_start = torch.where(should_swap, end_xy, start_xy)
+        canonical_end = torch.where(should_swap, start_xy, end_xy)
+
+        return torch.cat([canonical_start, canonical_end, rest], dim=1)

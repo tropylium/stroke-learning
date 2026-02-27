@@ -93,23 +93,17 @@ class Rectangle(Stroke[RectangleConfig, RectangleParams]):
         return drawing
 
     @override
-    def params_to_tensor(self, params: list[RectangleParams]) -> torch.Tensor:
-        return torch.stack(
-            [
-                torch.tensor([p.center_x, p.center_y, p.width, p.height, *p.color])
-                for p in params
-            ]
+    def single_param_to_tensor(self, param: RectangleParams) -> torch.Tensor:
+        return torch.tensor(
+            [param.center_x, param.center_y, param.width, param.height, *param.color]
         )
 
     @override
-    def tensor_to_params(self, tensor: torch.Tensor) -> list[RectangleParams]:
-        return [
-            RectangleParams(
-                tensor[i, 0].item(),
-                tensor[i, 1].item(),
-                tensor[i, 2].item(),
-                tensor[i, 3].item(),
-                tuple(tensor[i, 4:7].tolist()),
-            )
-            for i in range(tensor.shape[0])
-        ]
+    def single_tensor_to_param(self, tensor: torch.Tensor) -> RectangleParams:
+        return RectangleParams(
+            center_x=tensor[0].item(),
+            center_y=tensor[1].item(),
+            width=tensor[2].item(),
+            height=tensor[3].item(),
+            color=tuple(tensor[4:7].tolist()),
+        )
