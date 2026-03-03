@@ -16,8 +16,7 @@ training:
   # Dataset splits (must sum to <= dataset.length)
   train_size: 45000
   test_size: 5000
-  # Must be 0: ExampleLearningDataset uses a shared RNG, incompatible with multiprocessing
-  num_workers: 0
+
 
 # Model architecture parameters
 model:

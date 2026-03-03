@@ -1,5 +1,4 @@
 import logging
-from pathlib import Path
 
 import hydra
 import torch
@@ -45,11 +44,8 @@ def main(config: DictConfig) -> None:
     logger.info(
         f"Creating {config.dataset.name} dataset for {config.stroke.name} strokes..."
     )
-    # Pass device to dataset for GPU storage if num_workers=0
-    dataset_device = device if config.training.num_workers == 0 else None
-    if dataset_device is not None:
-        logger.info(f"Storing dataset tensors on {dataset_device} (num_workers=0)")
-    full_dataset = setup_dataset(stroke, config, logger, device=dataset_device)
+    logger.info(f"Storing dataset tensors on {device}")
+    full_dataset = setup_dataset(stroke, config, logger, device=device)
 
     # Save config enriched with full dataset metadata loaded from disk
     config_path = output_dir / "config.yaml"
@@ -68,20 +64,14 @@ def main(config: DictConfig) -> None:
     )
 
     # Create dataloaders
-    # Note: pin_memory only if dataset is on CPU (dataset_device is None)
-    pin_memory = (dataset_device is None) and (device.type == "cuda")
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=config.training.batch_size,
-        num_workers=config.training.num_workers,
         shuffle=True,
-        pin_memory=pin_memory,
     )
     test_dataloader = DataLoader(
         test_dataset,
         batch_size=config.training.batch_size,
-        num_workers=config.training.num_workers,
-        pin_memory=pin_memory,
     )
 
     param_dim = stroke.param_dim()
@@ -180,12 +170,15 @@ def main(config: DictConfig) -> None:
 
     # Save model locally (always save to output directory)
     model_path = output_dir / "final_model.pt"
-    torch.save({
-        'model_state_dict': model.state_dict(),
-        'config': OmegaConf.to_container(config, resolve=True),
-        'final_test_loss': final_test_loss,
-        'epoch': config.training.epochs,
-    }, model_path)
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "config": OmegaConf.to_container(config, resolve=True),
+            "final_test_loss": final_test_loss,
+            "epoch": config.training.epochs,
+        },
+        model_path,
+    )
     logger.info(f"Model saved to {model_path}")
 
     # Optionally upload to WandB (controlled by config)

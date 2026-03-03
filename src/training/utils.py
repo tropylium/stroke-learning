@@ -102,21 +102,19 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
     model.train()
     total_loss = 0.0
     num_batches = 0
-    
+
     for inputs, targets in dataloader:
-        # Move data to device
         inputs = inputs.to(device)
         targets = targets.to(device)
-        
         optimizer.zero_grad()
         outputs = model(inputs)
         loss = loss_fn(outputs, targets)
         loss.backward()
         optimizer.step()
-        
+
         total_loss += loss.item()
         num_batches += 1
-    
+
     return total_loss / num_batches
 
 

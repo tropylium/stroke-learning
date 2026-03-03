@@ -29,7 +29,7 @@ def setup_dataset(
         config: Full Hydra config (uses config.dataset)
         logger: Logger instance
         device: Device to store underlying StrokeDataset tensors on. Pass the
-                training device when num_workers=0 to avoid transfer overhead.
+                training device to avoid transfer overhead.
     """
     stroke_datasets = []
     for sd_cfg in config.dataset.stroke_datasets:

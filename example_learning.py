@@ -30,13 +30,9 @@ def main(config: DictConfig) -> None:
     logger.info(f"Using device: {device}")
 
     # Build dataset
-    # ExampleLearningDataset generates data on-the-fly from underlying StrokeDatasets;
-    # num_workers must be 0 due to shared RNG state.
     logger.info("Setting up dataset...")
-    dataset_device = device if config.training.num_workers == 0 else None
-    if dataset_device is not None:
-        logger.info(f"Storing underlying StrokeDataset tensors on {dataset_device}")
-    full_dataset = setup_dataset(config, logger, device=dataset_device)
+    logger.info(f"Storing underlying StrokeDataset tensors on {device}")
+    full_dataset = setup_dataset(config, logger, device=device)
     stroke = full_dataset.config.stroke_datasets[0].config.stroke
 
     # Save config enriched with full stroke dataset metadata loaded from disk
@@ -58,19 +54,14 @@ def main(config: DictConfig) -> None:
     train_dataset = Subset(full_dataset, range(train_size))
     test_dataset = Subset(full_dataset, range(train_size, train_size + test_size))
 
-    pin_memory = (dataset_device is None) and (device.type == "cuda")
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=config.training.batch_size,
-        num_workers=config.training.num_workers,
         shuffle=True,
-        pin_memory=pin_memory,
     )
     test_dataloader = DataLoader(
         test_dataset,
         batch_size=config.training.batch_size,
-        num_workers=config.training.num_workers,
-        pin_memory=pin_memory,
     )
 
     logger.info(

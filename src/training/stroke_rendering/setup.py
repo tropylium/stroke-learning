@@ -27,7 +27,7 @@ def setup_dataset(
         config: Hydra config
         logger: Logger instance
         device: Device to store tensors on. If None, uses CPU. Pass GPU device to avoid
-                transfer overhead during training (only if num_workers=0 in DataLoader).
+                transfer overhead during training.
     """
     input_config = StrokeDatasetConfig(
         stroke=stroke,

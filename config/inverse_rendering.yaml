@@ -19,8 +19,6 @@ training:
   # Dataset splits
   train_size: 9000
   test_size: 1000
-  # DataLoader workers (0 = single process, allows GPU dataset storage for faster training)
-  num_workers: 0
   
 # Model architecture parameters
 model:
