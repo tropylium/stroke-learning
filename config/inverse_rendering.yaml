@@ -13,9 +13,9 @@ name: ""
 training:
   epochs: 100
   batch_size: 64
-  learning_rate: 0.001  # Lower LR for inverse problem
+  learning_rate: 0.01
   # Loss function
-  loss: "mse"  # Mean Squared Error on stroke parameters
+  loss: "mse"
   # Dataset splits
   train_size: 9000
   test_size: 1000
