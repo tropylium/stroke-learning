@@ -15,12 +15,10 @@ training:
   batch_size: 64
   learning_rate: 0.01
   # Loss function
-  loss: "mse"  # Mean Squared Error
+  loss: "mse"
   # Dataset splits
-  train_size: 8000
-  test_size: 2000
-  # DataLoader workers (0 = single process, allows GPU dataset storage for faster training)
-  num_workers: 0
+  train_size: 9000
+  test_size: 1000
   
 # Model architecture parameters
 model:

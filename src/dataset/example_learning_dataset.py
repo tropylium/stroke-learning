@@ -49,7 +49,6 @@ class ExampleLearningDataset(Dataset):
 
     Note:
         - RNG is seeded per index for reproducibility across epochs.
-        - For multi-worker DataLoader (num_workers > 0), device must be CPU.
         - Currently only a single stroke dataset is supported; the list API
           is kept for forward compatibility with multi-stroke datasets.
     """

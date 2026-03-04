@@ -10,14 +10,16 @@ name: ""
 
 # Training hyperparameters
 training:
-  epochs: 100
+  epochs: 1000
   batch_size: 64
   learning_rate: 0.0001
   # Dataset splits (must sum to <= dataset.length)
-  train_size: 45000
-  test_size: 5000
-  # Must be 0: ExampleLearningDataset uses a shared RNG, incompatible with multiprocessing
-  num_workers: 0
+  train_size: 9000
+  test_size: 1000
+  warmup:
+    epochs: 100
+    start_factor: 1e-3
+
 
 # Model architecture parameters
 model:

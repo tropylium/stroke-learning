@@ -29,7 +29,7 @@ def setup_dataset(
         config: Full Hydra config (uses config.dataset)
         logger: Logger instance
         device: Device to store underlying StrokeDataset tensors on. Pass the
-                training device when num_workers=0 to avoid transfer overhead.
+                training device to avoid transfer overhead.
     """
     stroke_datasets = []
     for sd_cfg in config.dataset.stroke_datasets:
@@ -81,7 +81,7 @@ def setup_model(config: DictConfig, param_dim: int) -> NaiveTransformer:
     return NaiveTransformer(model_config)
 
 
-def train_epoch(model, stroke, dataloader, optimizer, device, loss_fn=F.mse_loss):
+def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse_loss):
     """Train model for one epoch (example learning).
 
     Dataset yields (example_images, example_params, query_image, query_params).
@@ -104,31 +104,29 @@ def train_epoch(model, stroke, dataloader, optimizer, device, loss_fn=F.mse_loss
     num_batches = 0
 
     for example_images, example_params, query_image, query_params in dataloader:
-        example_images = example_images.to(device)  # (B, N, C, H, W)
-        example_params = example_params.to(device)  # (B, N, param_dim)
-        query_image = query_image.to(device)         # (B, C, H, W)
-        query_params = query_params.to(device)       # (B, param_dim)
-
         # Concatenate all images: (B, N+1, C, H, W)
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
 
         optimizer.zero_grad()
         predicted_params = model(images, example_params)
         loss = loss_fn(
-            stroke.to_canonical_representation(predicted_params),
-            stroke.to_canonical_representation(query_params),
+            stroke.canonical_representation(predicted_params),
+            stroke.canonical_representation(query_params),
         )
-        loss.backward()
+        accelerator.backward(loss)
         optimizer.step()
 
         total_loss += loss.item()
         num_batches += 1
 
-    return total_loss / num_batches
+    loss = total_loss / num_batches
+    loss_tensor = torch.tensor(loss, device=accelerator.device)
+    global_loss = accelerator.reduce(loss_tensor, reduction="mean")
+    return global_loss.item()
 
 
 @torch.no_grad()
-def evaluate(model, stroke, dataloader, device, loss_fn=F.mse_loss):
+def evaluate(model, stroke, dataloader, loss_fn=F.mse_loss, accelerator=None):
     """Evaluate model on a dataset (example learning).
 
     Args:
@@ -146,22 +144,22 @@ def evaluate(model, stroke, dataloader, device, loss_fn=F.mse_loss):
     num_batches = 0
 
     for example_images, example_params, query_image, query_params in dataloader:
-        example_images = example_images.to(device)
-        example_params = example_params.to(device)
-        query_image = query_image.to(device)
-        query_params = query_params.to(device)
-
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
         predicted_params = model(images, example_params)
         loss = loss_fn(
-            stroke.to_canonical_representation(predicted_params),
-            stroke.to_canonical_representation(query_params),
+            stroke.canonical_representation(predicted_params),
+            stroke.canonical_representation(query_params),
         )
 
         total_loss += loss.item()
         num_batches += 1
 
-    return total_loss / num_batches
+    loss = total_loss / num_batches
+    if accelerator is not None:
+        loss_tensor = torch.tensor(loss, device=accelerator.device)
+        global_loss = accelerator.reduce(loss_tensor, reduction="mean")
+        return global_loss.item()
+    return loss
 
 
 def load_checkpoint(
