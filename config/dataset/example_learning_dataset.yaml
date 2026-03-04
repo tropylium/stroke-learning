@@ -7,18 +7,18 @@ name: example_learning
 stroke_datasets:
   - stroke:
       name: circle
-    save_dir: "data/stroke/circle"
+    save_dir: "data/circle"
     length: 10000
     seed: 42
     image_size: 128
     image_type: RGBA
 
 # Number of example (image, params) pairs per data point (n-1 context window)
-num_examples: 4
+num_examples: 10
 
 # Total number of data points this dataset can yield
 # Should be >= training.train_size + training.test_size
-length: 50000
+length: 10000
 
 # Random seed for reproducible sampling
 seed: 42
