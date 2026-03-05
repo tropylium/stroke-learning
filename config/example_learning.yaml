@@ -22,18 +22,31 @@ dataset:
   num_examples: 10
   length: 10000
   seed: 42
+  image_size: 128
+  image_type: RGBA
 
 # Training hyperparameters
 training:
-  epochs: 1000
+  epochs: 1000 # technically redundant with phases, but kept for backwards compatibility
   batch_size: 64
   learning_rate: 0.0001
   # Dataset splits (must sum to <= dataset.length)
   train_size: 9000
   test_size: 1000
-  warmup:
-    epochs: 100
-    start_factor: 1e-3
+  phases:
+    - name: "no-aug"
+      epochs: 100
+      apply_aug: false
+      warmup:
+        epochs: 50
+        start_factor: 1e-3
+    - name: "aug"
+      epochs: 900
+      apply_aug: true
+      warmup:
+        epochs: 100
+        start_factor: 1e-3
+  checkpoint_frequency: 100  # Save checkpoint every N epochs (starting at epoch 0). null to disable.
 
 
 # Model architecture parameters

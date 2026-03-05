@@ -58,6 +58,7 @@ class ExampleLearningDataset(Dataset):
         config: ExampleLearningDatasetConfig,
         logger: logging.Logger,
         device: torch.device = None,
+        apply_augmentation: bool = False,
     ):
         """
         Args:
@@ -82,6 +83,7 @@ class ExampleLearningDataset(Dataset):
             f"{config.num_examples} examples per point, param_dim={self.param_dim}"
         )
         self.rng = torch.Generator(device="cpu").manual_seed(self.config.seed)
+        self.apply_augmentation = apply_augmentation
 
     def __len__(self) -> int:
         return self.config.length
@@ -101,7 +103,7 @@ class ExampleLearningDataset(Dataset):
 
         n = self.config.num_examples + 1  # n-1 examples + 1 query
 
-        # Sample n random indices from the stroke dataset. overlaps are ok, since they occur so rarely. 
+        # Sample n random indices from the stroke dataset. overlaps are ok, since they occur so rarely.
         indices = torch.randint(0, len(stroke_dataset), (n,), generator=self.rng)
 
         # Gather params and images for all n samples
@@ -109,7 +111,8 @@ class ExampleLearningDataset(Dataset):
         images = stroke_dataset.image_tensors[indices]           # (n, C, H, W)
 
         # randomly permute params across param dimension
-        params = params[:, torch.randperm(params.shape[1], generator=self.rng)]
+        if self.apply_augmentation:
+            params = params[:, torch.randperm(params.shape[1], generator=self.rng)]
 
         example_images = images[:-1]    # (num_examples, C, H, W)
         example_params = params[:-1]    # (num_examples, param_dim)
