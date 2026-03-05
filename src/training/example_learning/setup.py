@@ -9,13 +9,11 @@ from src.dataset.example_learning_dataset import (
     ExampleLearningDataset,
     ExampleLearningDatasetConfig,
 )
-from src.dataset.stroke_dataset import StrokeDataset, StrokeDatasetConfig
-from src.strokes.registry import get_stroke
+from src.dataset.stroke_dataset import StrokeDataset
 from src.training.example_learning.naive_transformer import (
     NaiveTransformer,
     NaiveTransformerConfig,
 )
-from src.training.utils import get_image_channels
 
 
 def setup_dataset(
@@ -23,28 +21,45 @@ def setup_dataset(
     logger: logging.Logger,
     device: torch.device = None,
 ) -> ExampleLearningDataset:
-    """Setup ExampleLearningDataset from Hydra config.
+    """Load ExampleLearningDataset from stroke dataset directories.
+
+    Stroke directories are resolved in priority order:
+      1. config.stroke_datasets (list of dicts with save_dir + metadata) — used when
+         non-empty, e.g. when re-running from an enriched saved config.
+      2. config.strokes (list of stroke names) — shorthand that maps "name" to
+         "data/{name}".
 
     Args:
-        config: Full Hydra config (uses config.dataset)
+        config: Full Hydra config (uses config.strokes / config.stroke_datasets
+                and config.dataset)
         logger: Logger instance
         device: Device to store underlying StrokeDataset tensors on. Pass the
                 training device to avoid transfer overhead.
     """
+    if config.stroke_datasets:
+        save_dirs = [entry.save_dir for entry in config.stroke_datasets]
+    else:
+        save_dirs = [f"data/{name}" for name in config.strokes]
+
+    assert len(save_dirs) == 1, (
+        f"Currently only one stroke dataset is supported, got {len(save_dirs)}."
+    )
+
     stroke_datasets = []
-    for sd_cfg in config.dataset.stroke_datasets:
-        input_config = StrokeDatasetConfig(
-            stroke=get_stroke(sd_cfg.stroke),
-            save_dir=Path(sd_cfg.save_dir),
-            length=sd_cfg.length,
-            seed=sd_cfg.seed,
-            image_size=sd_cfg.image_size,
-            image_type=sd_cfg.image_type,
-        )
+    for save_dir in save_dirs:
         stroke_datasets.append(
-            StrokeDataset.load_from_dir(
-                Path(sd_cfg.save_dir), logger=logger, device=device, input_config=input_config
-            )
+            StrokeDataset.load_from_dir(Path(save_dir), logger=logger, device=device)
+        )
+
+    # Assert all stroke datasets have consistent image_size and image_type
+    image_size = stroke_datasets[0].config.image_size
+    image_type = stroke_datasets[0].config.image_type
+    for i, ds in enumerate(stroke_datasets[1:], start=1):
+        assert ds.config.image_size == image_size, (
+            f"Stroke dataset {i} image_size {ds.config.image_size} != {image_size}"
+        )
+        assert ds.config.image_type == image_type, (
+            f"Stroke dataset {i} image_type {ds.config.image_type} != {image_type}"
         )
 
     dataset_config = ExampleLearningDatasetConfig(
@@ -56,16 +71,20 @@ def setup_dataset(
     return ExampleLearningDataset(dataset_config, logger=logger)
 
 
-def setup_model(config: DictConfig, param_dim: int) -> NaiveTransformer:
+def setup_model(
+    config: DictConfig,
+    param_dim: int,
+    image_size: int,
+    image_channels: int,
+) -> NaiveTransformer:
     """Setup NaiveTransformer from Hydra config.
 
     Args:
         config: Full Hydra config (uses config.model and config.dataset)
         param_dim: Stroke parameter dimension (obtained from the dataset)
+        image_size: Image height/width (obtained from the loaded stroke dataset)
+        image_channels: Number of image channels (obtained from the loaded stroke dataset)
     """
-    image_size = config.dataset.stroke_datasets[0].image_size
-    image_channels = get_image_channels(config.dataset.stroke_datasets[0].image_type)
-
     model_config = NaiveTransformerConfig(
         image_size=image_size,
         image_channels=image_channels,
@@ -192,7 +211,9 @@ def load_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
     param_dim = checkpoint["param_dim"]
-    model = setup_model(config, param_dim)
+    image_size = checkpoint["image_size"]
+    image_channels = checkpoint["image_channels"]
+    model = setup_model(config, param_dim, image_size, image_channels)
     model.load_state_dict(checkpoint["model_state_dict"])
     model = model.to(device)
     model.eval()
