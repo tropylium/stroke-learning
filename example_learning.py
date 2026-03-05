@@ -14,7 +14,7 @@ from src.training.example_learning import (
     setup_model,
     train_epoch,
 )
-from src.training.utils import setup_logging, setup_output_dir
+from src.training.utils import get_image_channels, setup_logging, setup_output_dir
 
 
 @hydra.main(version_base=None, config_path="config", config_name="example_learning")
@@ -40,15 +40,17 @@ def main(config: DictConfig) -> None:
     logger.info(f"Storing underlying StrokeDataset tensors on {device}")
     full_dataset = setup_dataset(config, logger, device=device)
     stroke = full_dataset.config.stroke_datasets[0].config.stroke
+    sd_config = full_dataset.config.stroke_datasets[0].config
+    image_size = sd_config.image_size
+    image_channels = get_image_channels(sd_config.image_type)
 
-    # Save config enriched with full stroke dataset metadata loaded from disk
     if accelerator.is_main_process:
         config_path = output_dir / "config.yaml"
         config_dict = OmegaConf.to_container(config, resolve=True)
-        for i, sd in enumerate(full_dataset.config.stroke_datasets):
-            config_dict["dataset"]["stroke_datasets"][i].update(sd.config.to_dict())
-        with open(config_path, "w") as f:
-            OmegaConf.save(OmegaConf.create(config_dict), f)
+        config_dict["stroke_datasets"] = [
+            sd.config.to_dict() for sd in full_dataset.config.stroke_datasets
+        ]
+        OmegaConf.save(OmegaConf.create(config_dict), config_path)
         logger.info(f"Config saved to {config_path}")
 
     train_size = config.training.train_size
@@ -79,7 +81,7 @@ def main(config: DictConfig) -> None:
 
     # Build model
     param_dim = full_dataset.param_dim
-    model = setup_model(config, param_dim)
+    model = setup_model(config, param_dim, image_size, image_channels)
     model = model.to(device)
 
     logger.info("\n" + "=" * 80)
@@ -182,6 +184,8 @@ def main(config: DictConfig) -> None:
                 "final_test_loss": final_test_loss,
                 "epoch": config.training.epochs,
                 "param_dim": param_dim,
+                "image_size": image_size,
+                "image_channels": image_channels,
             },
             model_path,
         )

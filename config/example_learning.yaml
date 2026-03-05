@@ -1,12 +1,27 @@
 # Example Learning Training Configuration
 defaults:
-  - dataset: example_learning_dataset
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
+
+# Stroke shorthand: stroke names that map to "data/{name}" directories.
+# Currently only one stroke is supported; multi-stroke support is planned.
+strokes:
+  - "circle"
+
+# Full stroke dataset configs (auto-populated in saved run configs).
+# If non-empty, takes precedence over `strokes`. Use this to specify
+# custom dataset paths or when re-running from a saved config.
+stroke_datasets: []
+
+# Dataset configuration
+dataset:
+  num_examples: 10
+  length: 10000
+  seed: 42
 
 # Training hyperparameters
 training:
