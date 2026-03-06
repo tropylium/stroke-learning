@@ -5,16 +5,14 @@ import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
 
-from src.dataset.example_learning_dataset import (
-    ExampleLearningDataset,
-    ExampleLearningDatasetConfig,
-)
-from src.dataset.stroke_dataset import StrokeDataset
+from src.strokes import StrokeDataset
 from src.training.example_learning.naive_transformer import (
     NaiveTransformer,
     NaiveTransformerConfig,
 )
 from src.training.utils import get_image_channels
+
+from .dataset import ExampleLearningDataset, ExampleLearningDatasetConfig
 
 
 def setup_dataset(

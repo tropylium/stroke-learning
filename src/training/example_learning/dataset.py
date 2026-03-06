@@ -16,7 +16,7 @@ import torch
 from pydantic import BaseModel
 from torch.utils.data import Dataset
 
-from .stroke_dataset import StrokeDataset
+from src.strokes import StrokeDataset
 
 
 class ExampleLearningDatasetConfig(BaseModel):

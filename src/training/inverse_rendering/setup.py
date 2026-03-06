@@ -5,9 +5,7 @@ import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
 
-from src.dataset.stroke_dataset import StrokeDataset, StrokeDatasetConfig
-from src.strokes.registry import get_stroke
-from src.strokes.stroke import Stroke
+from src.strokes import Stroke, StrokeDataset, StrokeDatasetConfig, get_stroke
 from src.training.inverse_rendering.cnn import StrokeCNN, StrokeCNNConfig
 from src.training.utils import get_image_channels
 
