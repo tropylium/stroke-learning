@@ -1,5 +1,4 @@
 import logging
-from pathlib import Path
 
 import hydra
 import torch
@@ -14,7 +13,14 @@ from src.training.example_learning import (
     setup_model,
     train_epoch,
 )
-from src.training.utils import get_image_channels, setup_logging, setup_output_dir
+from src.training.utils import setup_logging, setup_output_dir
+
+
+def get_current_phase(epoch: int, phases: list[DictConfig]) -> tuple[int, DictConfig]:
+    for i, phase in enumerate(phases):
+        if epoch < sum(phase.epochs for phase in phases[: i + 1]):
+            return i, phase
+    return len(phases) - 1, phases[-1]
 
 
 @hydra.main(version_base=None, config_path="config", config_name="example_learning")
@@ -38,11 +44,10 @@ def main(config: DictConfig) -> None:
     # Build dataset
     logger.info("Setting up dataset...")
     logger.info(f"Storing underlying StrokeDataset tensors on {device}")
-    full_dataset = setup_dataset(config, logger, device=device)
+    full_dataset = setup_dataset(
+        config, logger, device=device, seed_hash=accelerator.process_index
+    )
     stroke = full_dataset.config.stroke_datasets[0].config.stroke
-    sd_config = full_dataset.config.stroke_datasets[0].config
-    image_size = sd_config.image_size
-    image_channels = get_image_channels(sd_config.image_type)
 
     if accelerator.is_main_process:
         config_path = output_dir / "config.yaml"
@@ -81,7 +86,7 @@ def main(config: DictConfig) -> None:
 
     # Build model
     param_dim = full_dataset.param_dim
-    model = setup_model(config, param_dim, image_size, image_channels)
+    model = setup_model(config, param_dim)
     model = model.to(device)
 
     logger.info("\n" + "=" * 80)
@@ -96,25 +101,34 @@ def main(config: DictConfig) -> None:
     # Optimizer and scheduler
     optimizer = torch.optim.Adam(model.parameters(), lr=config.training.learning_rate)
 
-    if config.training.warmup is not None:
+    # Setup phases
+    phases = config.training.phases
+    assert config.training.epochs == sum(phase.epochs for phase in phases), (
+        f"total epochs ({config.training.epochs}) must equal sum of phase epochs "
+        f"({sum(phase.epochs for phase in phases)})"
+    )
+    schedulers = []
+    milestones = []
+    running_sum = 0
+    for phase in phases:
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
             optimizer,
-            start_factor=config.training.warmup.start_factor,
+            start_factor=phase.warmup.start_factor,
             end_factor=1.0,
-            total_iters=config.training.warmup.epochs,
+            total_iters=phase.warmup.epochs,
         )
         cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=config.training.epochs - config.training.warmup.epochs
+            optimizer, T_max=phase.epochs - phase.warmup.epochs
         )
-        scheduler = torch.optim.lr_scheduler.SequentialLR(
-            optimizer,
-            schedulers=[warmup_scheduler, cosine_scheduler],
-            milestones=[config.training.warmup.epochs],
-        )
-    else:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=config.training.epochs
-        )
+        schedulers.extend([warmup_scheduler, cosine_scheduler])
+        milestones.extend([running_sum, running_sum + phase.warmup.epochs])
+        running_sum += phase.epochs
+
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer,
+        schedulers=schedulers,
+        milestones=milestones[1:],  # sequentialLR requires excluding milestone at 0
+    )
 
     # WandB
     wandb_disabled = config.wandb.get("disabled", False)
@@ -123,7 +137,9 @@ def main(config: DictConfig) -> None:
         wandb.init(mode="disabled")
     else:
         logger.info("Initializing WandB...")
-        wandb_run_name = config.wandb.name if config.wandb.name else config.get("name", None)
+        wandb_run_name = (
+            config.wandb.name if config.wandb.name else config.get("name", None)
+        )
         wandb_run_name = wandb_run_name if wandb_run_name else None
 
         wandb.init(
@@ -147,18 +163,39 @@ def main(config: DictConfig) -> None:
     model, optimizer, train_dataloader, test_dataloader = accelerator.prepare(
         model, optimizer, train_dataloader, test_dataloader
     )
+    checkpoint_frequency = config.training.get("checkpoint_frequency", None)
+    if checkpoint_frequency is not None:
+        assert checkpoint_frequency % config.wandb.test_interval == 0, (
+            f"checkpoint_frequency ({checkpoint_frequency}) must be a multiple of "
+            f"test_interval ({config.wandb.test_interval})"
+        )
+
     for epoch in range(config.training.epochs):
+        phase_idx, current_phase = get_current_phase(epoch, phases)
+        full_dataset.update_state(
+            epoch=epoch, apply_augmentation=current_phase.apply_aug
+        )
+
         train_loss = train_epoch(
             accelerator, model, stroke, train_dataloader, optimizer
         )
         scheduler.step()
 
         if epoch % config.wandb.log_interval == 0:
-            wandb.log({"train_loss": train_loss, "lr": scheduler.get_last_lr()[0]}, step=epoch)
+            wandb.log(
+                {
+                    "train_loss": train_loss,
+                    "lr": scheduler.get_last_lr()[0],
+                    "phase": current_phase.name,
+                    "phase_idx": phase_idx,
+                },
+                step=epoch,
+            )
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Train Loss: {train_loss:.6f}"
             )
 
+        test_loss = None
         if epoch % config.wandb.test_interval == 0:
             test_loss = evaluate(
                 model, stroke, test_dataloader, accelerator=accelerator
@@ -167,6 +204,23 @@ def main(config: DictConfig) -> None:
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
             )
+
+        if accelerator.is_main_process and checkpoint_frequency is not None:
+            if epoch % checkpoint_frequency == 0:
+                checkpoint_path = output_dir / f"checkpoint_{epoch:04d}.pt"
+                torch.save(
+                    {
+                        "model_state_dict": accelerator.unwrap_model(
+                            model
+                        ).state_dict(),
+                        "config": OmegaConf.to_container(config, resolve=True),
+                        "epoch": epoch,
+                        "test_loss": test_loss,
+                        "param_dim": param_dim,
+                    },
+                    checkpoint_path,
+                )
+                logger.info(f"Checkpoint saved to {checkpoint_path}")
 
     # Final evaluation
     logger.info("Running final evaluation...")
@@ -184,8 +238,6 @@ def main(config: DictConfig) -> None:
                 "final_test_loss": final_test_loss,
                 "epoch": config.training.epochs,
                 "param_dim": param_dim,
-                "image_size": image_size,
-                "image_channels": image_channels,
             },
             model_path,
         )

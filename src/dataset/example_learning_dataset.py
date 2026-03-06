@@ -58,6 +58,9 @@ class ExampleLearningDataset(Dataset):
         config: ExampleLearningDatasetConfig,
         logger: logging.Logger,
         device: torch.device = None,
+        apply_augmentation: bool = False,
+        epoch: int = 0,
+        seed_hash: int = None,
     ):
         """
         Args:
@@ -67,6 +70,7 @@ class ExampleLearningDataset(Dataset):
                           vectors in each data point.
             device: Device to store tensors on. If None, uses CPU. Pass the
                     training device when num_workers=0 to avoid transfer overhead.
+            seed_hash: additional information to inject into rng seeds
         """
         assert len(config.stroke_datasets) == 1, (
             "Multi-stroke ExampleDataset is not yet supported. "
@@ -81,7 +85,22 @@ class ExampleLearningDataset(Dataset):
             f"ExampleDataset ready: {config.length} data points, "
             f"{config.num_examples} examples per point, param_dim={self.param_dim}"
         )
-        self.rng = torch.Generator(device="cpu").manual_seed(self.config.seed)
+        self.effective_seed = (
+            self.config.seed
+            if seed_hash is None
+            else (self.config.seed + seed_hash * 2026)  # Current year = Magic number
+            & 0xFFFFFFFF
+        )
+        self.epoch = epoch
+        self.apply_augmentation = apply_augmentation
+
+    def update_state(
+        self, epoch: int | None = None, apply_augmentation: bool | None = None
+    ):
+        if epoch is not None:
+            self.epoch = epoch
+        if apply_augmentation is not None:
+            self.apply_augmentation = apply_augmentation
 
     def __len__(self) -> int:
         return self.config.length
@@ -94,22 +113,28 @@ class ExampleLearningDataset(Dataset):
             query_image:    (C, H, W)
             query_params:   (param_dim,)
         """
+        per_item_rng = torch.Generator(device="cpu").manual_seed(
+            self.effective_seed + index + self.epoch * self.config.length
+        )
 
         # sample a random stroke dataset
-        idx = torch.randint(0, len(self.config.stroke_datasets), (1,), generator=self.rng).item()
+        idx = torch.randint(
+            0, len(self.config.stroke_datasets), (1,), generator=per_item_rng
+        ).item()
         stroke_dataset = self.config.stroke_datasets[idx]
 
         n = self.config.num_examples + 1  # n-1 examples + 1 query
 
-        # Sample n random indices from the stroke dataset. overlaps are ok, since they occur so rarely. 
-        indices = torch.randint(0, len(stroke_dataset), (n,), generator=self.rng)
+        # Sample n random indices from the stroke dataset. overlaps are ok, since they occur so rarely.
+        indices = torch.randint(0, len(stroke_dataset), (n,), generator=per_item_rng)
 
         # Gather params and images for all n samples
         params = stroke_dataset.stroke_param_tensors[indices]   # (n, param_dim)
         images = stroke_dataset.image_tensors[indices]           # (n, C, H, W)
 
         # randomly permute params across param dimension
-        params = params[:, torch.randperm(params.shape[1], generator=self.rng)]
+        if self.apply_augmentation:
+            params = params[:, torch.randperm(params.shape[1], generator=per_item_rng)]
 
         example_images = images[:-1]    # (num_examples, C, H, W)
         example_params = params[:-1]    # (num_examples, param_dim)

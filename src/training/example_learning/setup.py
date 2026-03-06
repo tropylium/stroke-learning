@@ -14,12 +14,14 @@ from src.training.example_learning.naive_transformer import (
     NaiveTransformer,
     NaiveTransformerConfig,
 )
+from src.training.utils import get_image_channels
 
 
 def setup_dataset(
     config: DictConfig,
     logger: logging.Logger,
     device: torch.device = None,
+    seed_hash: int = None,
 ) -> ExampleLearningDataset:
     """Load ExampleLearningDataset from stroke dataset directories.
 
@@ -51,15 +53,15 @@ def setup_dataset(
             StrokeDataset.load_from_dir(Path(save_dir), logger=logger, device=device)
         )
 
-    # Assert all stroke datasets have consistent image_size and image_type
-    image_size = stroke_datasets[0].config.image_size
-    image_type = stroke_datasets[0].config.image_type
-    for i, ds in enumerate(stroke_datasets[1:], start=1):
-        assert ds.config.image_size == image_size, (
-            f"Stroke dataset {i} image_size {ds.config.image_size} != {image_size}"
+    # Assert all stroke datasets match the image_size and image_type declared in config.dataset
+    for i, ds in enumerate(stroke_datasets):
+        assert ds.config.image_size == config.dataset.image_size, (
+            f"Stroke dataset {i} image_size {ds.config.image_size} "
+            f"!= config.dataset.image_size {config.dataset.image_size}"
         )
-        assert ds.config.image_type == image_type, (
-            f"Stroke dataset {i} image_type {ds.config.image_type} != {image_type}"
+        assert ds.config.image_type == config.dataset.image_type, (
+            f"Stroke dataset {i} image_type {ds.config.image_type} "
+            f"!= config.dataset.image_type {config.dataset.image_type}"
         )
 
     dataset_config = ExampleLearningDatasetConfig(
@@ -68,14 +70,12 @@ def setup_dataset(
         length=config.dataset.length,
         seed=config.dataset.seed,
     )
-    return ExampleLearningDataset(dataset_config, logger=logger)
+    return ExampleLearningDataset(dataset_config, logger=logger, seed_hash=seed_hash)
 
 
 def setup_model(
     config: DictConfig,
     param_dim: int,
-    image_size: int,
-    image_channels: int,
 ) -> NaiveTransformer:
     """Setup NaiveTransformer from Hydra config.
 
@@ -86,8 +86,8 @@ def setup_model(
         image_channels: Number of image channels (obtained from the loaded stroke dataset)
     """
     model_config = NaiveTransformerConfig(
-        image_size=image_size,
-        image_channels=image_channels,
+        image_size=config.dataset.image_size,
+        image_channels=get_image_channels(config.dataset.image_type),
         embedding_dim=config.model.embedding_dim,
         stroke_param_dim=param_dim,
         num_examples=config.dataset.num_examples,
@@ -211,9 +211,7 @@ def load_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
     param_dim = checkpoint["param_dim"]
-    image_size = checkpoint["image_size"]
-    image_channels = checkpoint["image_channels"]
-    model = setup_model(config, param_dim, image_size, image_channels)
+    model = setup_model(config, param_dim)
     model.load_state_dict(checkpoint["model_state_dict"])
     model = model.to(device)
     model.eval()
