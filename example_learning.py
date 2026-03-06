@@ -44,7 +44,9 @@ def main(config: DictConfig) -> None:
     # Build dataset
     logger.info("Setting up dataset...")
     logger.info(f"Storing underlying StrokeDataset tensors on {device}")
-    full_dataset = setup_dataset(config, logger, device=device)
+    full_dataset = setup_dataset(
+        config, logger, device=device, seed_hash=accelerator.process_index
+    )
     stroke = full_dataset.config.stroke_datasets[0].config.stroke
 
     if accelerator.is_main_process:
@@ -170,7 +172,9 @@ def main(config: DictConfig) -> None:
 
     for epoch in range(config.training.epochs):
         phase_idx, current_phase = get_current_phase(epoch, phases)
-        full_dataset.apply_augmentation = current_phase.apply_aug
+        full_dataset.update_state(
+            epoch=epoch, apply_augmentation=current_phase.apply_aug
+        )
 
         train_loss = train_epoch(
             accelerator, model, stroke, train_dataloader, optimizer

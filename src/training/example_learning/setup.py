@@ -21,6 +21,7 @@ def setup_dataset(
     config: DictConfig,
     logger: logging.Logger,
     device: torch.device = None,
+    seed_hash: int = None,
 ) -> ExampleLearningDataset:
     """Load ExampleLearningDataset from stroke dataset directories.
 
@@ -69,7 +70,7 @@ def setup_dataset(
         length=config.dataset.length,
         seed=config.dataset.seed,
     )
-    return ExampleLearningDataset(dataset_config, logger=logger)
+    return ExampleLearningDataset(dataset_config, logger=logger, seed_hash=seed_hash)
 
 
 def setup_model(
