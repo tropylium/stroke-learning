@@ -1,13 +1,20 @@
 # Inverse Rendering Training Configuration
 defaults:
-  - stroke: rectangle
-  - dataset: stroke_dataset
   - _self_
+  - stroke: null 
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
+
+# Stroke shorthand: stroke name that maps to "data/{name}" directory.
+stroke: "rectangle"
+
+# Full stroke dataset config (auto-populated in saved run configs).
+# If non-empty, takes precedence over `stroke`. Use this to specify a
+# custom dataset path or when re-running from a saved config.
+stroke_dataset: null
 
 # Training hyperparameters
 training:
@@ -22,9 +29,6 @@ training:
   
 # Model architecture parameters
 model:
-  stroke_param_dim: null  # Set automatically based on stroke type
-  image_size: 128
-  image_channels: 3  # NOTE: This is ignored - channels are determined by dataset.image_type (RGB=3, RGBA=4)
   num_linear_layers: 4
   transition_hidden_dim: 4096
   num_conv_blocks: 3

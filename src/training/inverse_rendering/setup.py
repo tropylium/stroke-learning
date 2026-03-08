@@ -5,53 +5,57 @@ import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
 
-from src.strokes import Stroke, StrokeDataset, StrokeDatasetConfig, get_stroke
+from src.strokes import Stroke, StrokeDataset, get_stroke
 from src.training.inverse_rendering.cnn import StrokeCNN, StrokeCNNConfig
 from src.training.utils import get_image_channels
 
 
 def setup_stroke(config: DictConfig) -> Stroke:
-    """Setup stroke with config from Hydra composition."""
-    # get_stroke already handles instantiation from DictConfig
-    return get_stroke(config.stroke)
+    """Setup stroke from config.
+
+    Uses config.stroke_dataset.stroke (full config, e.g. from a saved run) if
+    non-empty, otherwise falls back to config.stroke (shorthand name).
+    """
+    if config.stroke_dataset:
+        return get_stroke(OmegaConf.create(dict(config.stroke_dataset.stroke)))
+    return get_stroke(OmegaConf.create({"name": config.stroke}))
 
 
 def setup_dataset(
-    stroke: Stroke, config: DictConfig, logger: logging.Logger, device: torch.device = None
+    config: DictConfig, logger: logging.Logger, device: torch.device = None
 ) -> StrokeDataset:
-    """Setup dataset with config from Hydra composition.
-    
+    """Load StrokeDataset from disk.
+
+    Resolves the dataset directory in priority order:
+      1. config.stroke_dataset.save_dir — used when non-empty (e.g. saved run config).
+      2. config.stroke — shorthand that maps "name" to "data/{name}".
+
     Args:
-        stroke: Stroke instance
-        config: Hydra config
+        config: Full Hydra config
         logger: Logger instance
-        device: Device to store tensors on. If None, uses CPU. Pass GPU device to avoid
-                transfer overhead during training.
+        device: Device to store tensors on. Pass GPU device to avoid transfer overhead.
     """
-    input_config = StrokeDatasetConfig(
-        stroke=stroke,
-        save_dir=Path(config.dataset.save_dir),
-        length=config.dataset.length,
-        image_size=config.dataset.image_size,
-        image_type=config.dataset.image_type,
-        seed=config.dataset.seed,
-    )
-    return StrokeDataset.load_from_dir(
-        Path(config.dataset.save_dir), logger=logger, device=device, input_config=input_config
-    )
+    if config.stroke_dataset:
+        save_dir = Path(config.stroke_dataset.save_dir)
+    else:
+        save_dir = Path(f"data/{config.stroke}")
+
+    return StrokeDataset.load_from_dir(save_dir, logger=logger, device=device)
 
 
 def setup_model(stroke: Stroke, config: DictConfig) -> StrokeCNN:
-    """
-    Setup model with config from Hydra composition.
-    
+    """Setup model with config from Hydra composition.
+
     Note: For inverse rendering, the model predicts stroke parameters from images.
     Input: image (B, C, H, W) → Output: stroke params (B, param_dim)
+
+    Requires config.stroke_dataset to be populated (i.e. config has been
+    enriched after loading the dataset).
     """
     model_config = StrokeCNNConfig(
         stroke_param_dim=stroke.param_dim(),
-        image_size=config.dataset.image_size,
-        image_channels=get_image_channels(config.dataset.image_type),
+        image_size=config.stroke_dataset.image_size,
+        image_channels=get_image_channels(config.stroke_dataset.image_type),
         num_linear_layers=config.model.num_linear_layers,
         transition_hidden_dim=config.model.transition_hidden_dim,
         num_conv_blocks=config.model.num_conv_blocks,

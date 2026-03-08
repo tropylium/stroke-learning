@@ -1,13 +1,20 @@
 # Stroke Rendering Training Configuration
 defaults:
-  - stroke: rectangle
-  - dataset: stroke_dataset
   - _self_
+  - stroke: null
   - override hydra/hydra_logging: disabled  
   - override hydra/job_logging: disabled
 
 # Optional run name (used in output directory: {timestamp}_{name})
 name: ""
+
+# Stroke shorthand: stroke name that maps to "data/{name}" directory.
+stroke: "rectangle"
+
+# Full stroke dataset config (auto-populated in saved run configs).
+# If non-empty, takes precedence over `stroke`. Use this to specify a
+# custom dataset path or when re-running from a saved config.
+stroke_dataset: null
 
 # Training hyperparameters
 training:
