@@ -27,32 +27,28 @@ def main(config: DictConfig) -> None:
 
     logger.info(f"Output directory: {output_dir}")
 
-    # Instantiate stroke with config from Hydra composition
+    # Instantiate stroke
     stroke = setup_stroke(config)
-    logger.info(f"Using stroke: {config.stroke.name} with config: {stroke.config}")
+    logger.info(f"Using stroke: {stroke.config}")
 
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
-    # Automatically set image_channels based on image_type
-    image_type = config.dataset.image_type
+    logger.info(f"Storing dataset tensors on {device}")
+    full_dataset = setup_dataset(config, logger, device=device)
+
+    # Enrich config with full stroke dataset metadata (makes stroke_dataset.* available)
+    config_dict = OmegaConf.to_container(config, resolve=True)
+    config_dict["stroke_dataset"] = full_dataset.config.to_dict()
+    config = OmegaConf.create(config_dict)
+
+    image_type = config.stroke_dataset.image_type
     image_channels = get_image_channels(image_type)
     logger.info(f"Using image type: {image_type} ({image_channels} channels)")
 
-    # Create dataset using compositional config
-    logger.info(
-        f"Creating {config.dataset.name} dataset for {config.stroke.name} strokes..."
-    )
-    logger.info(f"Storing dataset tensors on {device}")
-    full_dataset = setup_dataset(stroke, config, logger, device=device)
-
-    # Save config enriched with full dataset metadata loaded from disk
     config_path = output_dir / "config.yaml"
-    config_dict = OmegaConf.to_container(config, resolve=True)
-    config_dict["dataset"].update(full_dataset.config.to_dict())
-    with open(config_path, "w") as f:
-        OmegaConf.save(OmegaConf.create(config_dict), f)
+    OmegaConf.save(config, config_path)
     logger.info(f"Config saved to {config_path}")
 
     # Split into train/test
@@ -60,7 +56,8 @@ def main(config: DictConfig) -> None:
         full_dataset, range(config.training.train_size)
     )
     test_dataset = torch.utils.data.Subset(
-        full_dataset, range(config.training.train_size, config.dataset.length)
+        full_dataset,
+        range(config.training.train_size, config.training.train_size + config.training.test_size),
     )
 
     # Create dataloaders
@@ -76,7 +73,7 @@ def main(config: DictConfig) -> None:
 
     param_dim = stroke.param_dim()
     logger.info(
-        f"Dataset created with {config.dataset.length} samples, param_dim={param_dim}"
+        f"Dataset: {full_dataset.config.length} samples, param_dim={param_dim}"
     )
     logger.info(
         f"Train set: {config.training.train_size} samples, "
@@ -98,7 +95,7 @@ def main(config: DictConfig) -> None:
         f"Initial channels: {model.initial_channels}, Initial spatial size: {model.initial_spatial_size}x{model.initial_spatial_size}"
     )
     logger.info(
-        f"Output size: {image_channels}x{config.dataset.image_size}x{config.dataset.image_size}"
+        f"Output size: {image_channels}x{config.stroke_dataset.image_size}x{config.stroke_dataset.image_size}"
     )
     logger.info("=" * 80 + "\n")
 

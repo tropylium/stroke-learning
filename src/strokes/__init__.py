@@ -4,6 +4,11 @@ from .line import Line, LineConfig, LineParams
 from .rectangle import Rectangle, RectangleConfig, RectangleParams
 from .registry import get_stroke, get_stroke_class, to_config_dict
 from .stroke import Stroke, StrokeConfig, StrokeParams
+from .stroke_dataset import (
+    StrokeDataset,
+    StrokeDatasetConfig,
+    generate_params_image_pairs,
+)
 from .utils import drawsvg_to_pil, pil_to_tensor, tensor_to_pil
 
 __all__ = [
@@ -34,4 +39,8 @@ __all__ = [
     "get_stroke_class",
     "to_config_dict",
     "get_stroke",
+    # StrokeDataset
+    "StrokeDataset",
+    "StrokeDatasetConfig",
+    "generate_params_image_pairs",
 ]

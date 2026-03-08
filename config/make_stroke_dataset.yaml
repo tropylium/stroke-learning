@@ -1,5 +1,4 @@
 defaults:
-  - dataset/stroke_dataset@_global_
   - stroke: circle
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -7,6 +6,26 @@ defaults:
 
 # Overwrite existing dataset if it already exists
 overwrite: false
+
+# StrokeDataset configuration
+name: stroke_dataset
+
+# Dataset directory (relative to workspace root or absolute path)
+# Each dataset gets its own directory with config.yaml, params.pt, and images/
+save_dir: "data/${stroke.name}"
+
+# Number of samples in the dataset
+length: 10000
+
+# Random seed for reproducible dataset generation
+seed: 42
+
+# Image dimensions (square images)
+image_size: 128
+
+# Image format: "RGBA" (4 channels with alpha) or "RGB" (3 channels)
+# RGBA is recommended for strokes with transparency
+image_type: "RGBA"
 
 hydra:
   output_subdir: null

@@ -5,8 +5,7 @@ import hydra
 from omegaconf import DictConfig
 from pydantic import BaseModel
 
-from src.dataset import StrokeDataset, StrokeDatasetConfig
-from src.strokes import get_stroke
+from src.strokes import StrokeDataset, StrokeDatasetConfig, get_stroke
 
 
 class MakeStrokeDatasetConfig(StrokeDatasetConfig):
