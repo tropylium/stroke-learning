@@ -10,7 +10,6 @@ from .utils import flatten_list, to_rgb_hex
 
 class TriangleConfig(StrokeConfig):
     name: Literal["triangle"] = "triangle"
-    colors: Literal["all", "stroke only", "fill only"] = "all"
 
 
 @dataclass
@@ -18,12 +17,17 @@ class TriangleParams(StrokeParams):
     vertex1: tuple[float, float]
     vertex2: tuple[float, float]
     vertex3: tuple[float, float]
-    stroke_width: float | None
-    stroke_color: tuple[float, float, float] | None
-    fill_color: tuple[float, float, float] | None
+    color: tuple[float, float, float]
 
     def __str__(self) -> str:
-        return f"TriangleParams(vertex1={self.vertex1}, vertex2={self.vertex2}, vertex3={self.vertex3}, stroke_width={self.stroke_width}, stroke_color={self.stroke_color}, fill_color={self.fill_color})"
+        return (
+            f"TriangleParams(\n"
+            f"  vertex1=({self.vertex1[0]:.2f}, {self.vertex1[1]:.2f}),\n"
+            f"  vertex2=({self.vertex2[0]:.2f}, {self.vertex2[1]:.2f}),\n"
+            f"  vertex3=({self.vertex3[0]:.2f}, {self.vertex3[1]:.2f}),\n"
+            f"  color=({self.color[0]:.2f}, {self.color[1]:.2f}, {self.color[2]:.2f})\n"
+            f")"
+        )
 
 
 class Triangle(Stroke[TriangleConfig, TriangleParams]):
@@ -32,9 +36,7 @@ class Triangle(Stroke[TriangleConfig, TriangleParams]):
 
     @override
     def param_dim(self) -> int:
-        stroke_dim = 4 if self.config.colors in ["stroke only", "all"] else 0
-        fill_dim = 3 if self.config.colors in ["fill only", "all"] else 0
-        return 6 + stroke_dim + fill_dim
+        return 9
 
     @override
     def generate(
@@ -42,13 +44,6 @@ class Triangle(Stroke[TriangleConfig, TriangleParams]):
     ) -> list[TriangleParams]:
         result = torch.rand(N, self.param_dim(), generator=rng)
 
-        if self.config.colors != "fill only":
-            stroke_width = result[:, 6:7]
-            # make small strokes more likely
-            # make zero width strokes impossible
-            stroke_width = 0.01 + 0.99 * torch.exp(4 * stroke_width) / torch.exp(torch.tensor(5))
-            result[:, 6:7] = stroke_width
-        
         return self.tensor_to_params(result)
 
     @override
@@ -64,11 +59,8 @@ class Triangle(Stroke[TriangleConfig, TriangleParams]):
         ]
         triangle = drawsvg.Lines(
             *transformed_vertices,
-            stroke=to_rgb_hex(param.stroke_color) if param.stroke_color is not None else None,
-            fill=to_rgb_hex(param.fill_color) if param.fill_color is not None else None,
+            fill=to_rgb_hex(param.color),
             close="true",
-            stroke_width=canvas_size * param.stroke_width if param.stroke_width is not None else 0,
-            stroke_linejoin='round',
         )
         drawing.append(triangle)
         return drawing
@@ -81,36 +73,18 @@ class Triangle(Stroke[TriangleConfig, TriangleParams]):
                     list(param.vertex1),
                     list(param.vertex2),
                     list(param.vertex3),
-                    [param.stroke_width] if param.stroke_width is not None else [],
-                    list(param.stroke_color) if param.stroke_color is not None else [],
-                    list(param.fill_color) if param.fill_color is not None else [],
+                    list(param.color),
                 ]
             )
         )
 
     @override
     def single_tensor_to_param(self, tensor: torch.Tensor) -> TriangleParams:
-        match self.config.colors:
-            case "stroke only":
-                stroke_width = tensor[6:7].item()
-                stroke_color = tuple(tensor[7:10].tolist())
-                fill_color = None
-            case "fill only":
-                stroke_width = None
-                stroke_color = None
-                fill_color = tuple(tensor[6:9].tolist())
-            case "all":
-                stroke_width = tensor[6:7].item()
-                stroke_color = tuple(tensor[7:10].tolist())
-                fill_color = tuple(tensor[10:13].tolist())
-            
         return TriangleParams(
             vertex1=tuple(tensor[0:2].tolist()),
             vertex2=tuple(tensor[2:4].tolist()),
             vertex3=tuple(tensor[4:6].tolist()),
-            stroke_width=stroke_width,
-            stroke_color=stroke_color,
-            fill_color=fill_color,
+            color=tuple(tensor[6:9].tolist()),
         )
 
     @override
