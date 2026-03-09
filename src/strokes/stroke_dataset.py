@@ -162,7 +162,7 @@ class StrokeDataset(Dataset):
         self.device = device if device is not None else torch.device("cpu")
 
         # Load all params from single file
-        self.stroke_param_tensors = torch.load(
+        self.stroke_param_tensors: torch.Tensor = torch.load(
             self.config.save_dir / self.PARAMS_FILE,
             map_location=self.device,  # Load directly to target device
             weights_only=True,

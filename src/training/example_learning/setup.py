@@ -7,9 +7,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from src.strokes import StrokeDataset
 from src.training.example_learning.naive_transformer import (
-    NaiveTransformer,
-    NaiveTransformerConfig,
-)
+    NaiveTransformer, NaiveTransformerConfig)
 from src.training.utils import get_image_channels
 
 from .dataset import ExampleLearningDataset, ExampleLearningDatasetConfig
@@ -20,7 +18,7 @@ def setup_dataset(
     logger: logging.Logger,
     device: torch.device = None,
     seed_hash: int = None,
-) -> ExampleLearningDataset:
+) -> tuple[ExampleLearningDataset, ExampleLearningDataset | None]:
     """Load ExampleLearningDataset from stroke dataset directories.
 
     Stroke directories are resolved in priority order:
@@ -36,23 +34,29 @@ def setup_dataset(
         device: Device to store underlying StrokeDataset tensors on. Pass the
                 training device to avoid transfer overhead.
     """
-    if config.stroke_datasets:
-        save_dirs = [entry.save_dir for entry in config.stroke_datasets]
-    else:
-        save_dirs = [f"data/{name}" for name in config.strokes]
+    def load_stroke_datasets(config: DictConfig) -> list[StrokeDataset]:
+        if config.stroke_datasets:
+            save_dirs = [entry.save_dir for entry in config.stroke_datasets]
+        else:
+            save_dirs = [f"data/{name}" for name in config.strokes]
 
-    assert len(save_dirs) == 1, (
-        f"Currently only one stroke dataset is supported, got {len(save_dirs)}."
+        stroke_datasets = []
+        for save_dir in save_dirs:
+            stroke_datasets.append(
+                StrokeDataset.load_from_dir(
+                    Path(save_dir), logger=logger, device=device
+                )
+            )
+
+        return stroke_datasets
+
+    stroke_datasets = load_stroke_datasets(config)
+    unseen_stroke_datasets = (
+        load_stroke_datasets(config.unseen) if config.unseen is not None else None
     )
 
-    stroke_datasets = []
-    for save_dir in save_dirs:
-        stroke_datasets.append(
-            StrokeDataset.load_from_dir(Path(save_dir), logger=logger, device=device)
-        )
-
     # Assert all stroke datasets match the image_size and image_type declared in config.dataset
-    for i, ds in enumerate(stroke_datasets):
+    for i, ds in enumerate(stroke_datasets + (unseen_stroke_datasets or [])):
         assert ds.config.image_size == config.dataset.image_size, (
             f"Stroke dataset {i} image_size {ds.config.image_size} "
             f"!= config.dataset.image_size {config.dataset.image_size}"
@@ -62,32 +66,53 @@ def setup_dataset(
             f"!= config.dataset.image_type {config.dataset.image_type}"
         )
 
+    # Assert model's stroke_param_dim is large enough to accommodate all loaded strokes
+    model_param_dim = config.model.stroke_param_dim
+    all_stroke_datasets = stroke_datasets + (unseen_stroke_datasets or [])
+    for ds in all_stroke_datasets:
+        actual_dim = ds.config.stroke.param_dim()
+        assert model_param_dim >= actual_dim, (
+            f"config.model.stroke_param_dim ({model_param_dim}) is too small for "
+            f"stroke '{ds.config.stroke}' which requires param_dim={actual_dim}."
+        )
+
     dataset_config = ExampleLearningDatasetConfig(
         stroke_datasets=stroke_datasets,
         num_examples=config.dataset.num_examples,
         length=config.dataset.length,
         seed=config.dataset.seed,
     )
-    return ExampleLearningDataset(dataset_config, logger=logger, seed_hash=seed_hash)
+
+    return ExampleLearningDataset(
+        dataset_config, param_dim=model_param_dim, logger=logger, seed_hash=seed_hash
+    ), (
+        ExampleLearningDataset(
+            ExampleLearningDatasetConfig(
+                stroke_datasets=unseen_stroke_datasets,
+                num_examples=config.dataset.num_examples,
+                length=config.unseen.length,
+                seed=config.dataset.seed,
+            ),
+            param_dim=model_param_dim,
+            logger=logger,
+            seed_hash=seed_hash,
+        )
+        if unseen_stroke_datasets
+        else None
+    )
 
 
-def setup_model(
-    config: DictConfig,
-    param_dim: int,
-) -> NaiveTransformer:
+def setup_model(config: DictConfig) -> NaiveTransformer:
     """Setup NaiveTransformer from Hydra config.
 
     Args:
         config: Full Hydra config (uses config.model and config.dataset)
-        param_dim: Stroke parameter dimension (obtained from the dataset)
-        image_size: Image height/width (obtained from the loaded stroke dataset)
-        image_channels: Number of image channels (obtained from the loaded stroke dataset)
     """
     model_config = NaiveTransformerConfig(
         image_size=config.dataset.image_size,
         image_channels=get_image_channels(config.dataset.image_type),
         embedding_dim=config.model.embedding_dim,
-        stroke_param_dim=param_dim,
+        stroke_param_dim=config.model.stroke_param_dim,
         num_examples=config.dataset.num_examples,
         num_conv_layers=config.model.num_conv_layers,
         num_attention_heads=config.model.num_attention_heads,
@@ -98,16 +123,51 @@ def setup_model(
     return NaiveTransformer(model_config)
 
 
-def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse_loss):
+def compute_loss(
+    dataset: ExampleLearningDataset,
+    predicted_params: torch.Tensor,
+    query_params: torch.Tensor,
+    stroke_indices: torch.Tensor,
+    valid_param_mask: torch.Tensor,
+) -> torch.Tensor:
+
+    strokes = dataset.strokes
+
+    loss = torch.tensor(0.0, device=predicted_params.device)
+    for stroke_idx in stroke_indices.unique():
+        stroke = strokes[stroke_idx]
+        stroke_select_mask = stroke_indices == stroke_idx
+        valid_stroke_param_mask = valid_param_mask[stroke_select_mask]
+
+        loss += (
+            F.mse_loss(
+                stroke.canonical_representation(
+                    predicted_params[stroke_select_mask][
+                        valid_stroke_param_mask
+                    ].reshape(-1, stroke.param_dim())
+                ),
+                stroke.canonical_representation(
+                    query_params[stroke_select_mask][valid_stroke_param_mask].reshape(
+                        -1, stroke.param_dim()
+                    )
+                ),
+                reduction="mean",
+            )
+            * stroke_select_mask.sum()
+        )
+    return loss / stroke_indices.shape[0]
+
+
+def train_epoch(accelerator, model, dataset, dataloader, optimizer):
     """Train model for one epoch (example learning).
 
-    Dataset yields (example_images, example_params, query_image, query_params).
+    Dataset yields (stroke_idxs, valid_param_mask, example_images, example_params, query_image, query_params).
     We combine example_images and query_image into the full image sequence that
     NaiveTransformer expects.
 
     Args:
         model: NaiveTransformer
-        stroke: Stroke instance (used for canonical representation of params)
+        dataset: ExampleLearningDataset
         dataloader: Training dataloader
         optimizer: Optimizer
         device: Training device
@@ -120,15 +180,25 @@ def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse
     total_loss = 0.0
     num_batches = 0
 
-    for example_images, example_params, query_image, query_params in dataloader:
+    for (
+        stroke_idxs,
+        valid_param_mask,
+        example_images,
+        example_params,
+        query_image,
+        query_params,
+    ) in dataloader:
         # Concatenate all images: (B, N+1, C, H, W)
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
 
         optimizer.zero_grad()
         predicted_params = model(images, example_params)
-        loss = loss_fn(
-            stroke.canonical_representation(predicted_params),
-            stroke.canonical_representation(query_params),
+        loss = compute_loss(
+            dataset,
+            predicted_params,
+            query_params,
+            stroke_idxs,
+            valid_param_mask,
         )
         accelerator.backward(loss)
         optimizer.step()
@@ -143,12 +213,12 @@ def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse
 
 
 @torch.no_grad()
-def evaluate(model, stroke, dataloader, loss_fn=F.mse_loss, accelerator=None):
+def evaluate(model, dataset, dataloader, accelerator=None):
     """Evaluate model on a dataset (example learning).
 
     Args:
         model: NaiveTransformer
-        stroke: Stroke instance (used for canonical representation of params)
+        dataset: ExampleLearningDataset
         dataloader: Evaluation dataloader
         device: Training device
         loss_fn: Loss function (default: MSE)
@@ -160,12 +230,22 @@ def evaluate(model, stroke, dataloader, loss_fn=F.mse_loss, accelerator=None):
     total_loss = 0.0
     num_batches = 0
 
-    for example_images, example_params, query_image, query_params in dataloader:
+    for (
+        stroke_idxs,
+        valid_param_mask,
+        example_images,
+        example_params,
+        query_image,
+        query_params,
+    ) in dataloader:
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
         predicted_params = model(images, example_params)
-        loss = loss_fn(
-            stroke.canonical_representation(predicted_params),
-            stroke.canonical_representation(query_params),
+        loss = compute_loss(
+            dataset,
+            predicted_params,
+            query_params,
+            stroke_idxs,
+            valid_param_mask,
         )
 
         total_loss += loss.item()
@@ -208,8 +288,7 @@ def load_checkpoint(
         raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
-    param_dim = checkpoint["param_dim"]
-    model = setup_model(config, param_dim)
+    model = setup_model(config)
     model.load_state_dict(checkpoint["model_state_dict"])
     model = model.to(device)
     model.eval()

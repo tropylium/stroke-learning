@@ -44,10 +44,9 @@ def main(config: DictConfig) -> None:
     # Build dataset
     logger.info("Setting up dataset...")
     logger.info(f"Storing underlying StrokeDataset tensors on {device}")
-    full_dataset = setup_dataset(
+    full_dataset, unseen_dataset = setup_dataset(
         config, logger, device=device, seed_hash=accelerator.process_index
     )
-    stroke = full_dataset.config.stroke_datasets[0].config.stroke
 
     if accelerator.is_main_process:
         config_path = output_dir / "config.yaml"
@@ -60,9 +59,9 @@ def main(config: DictConfig) -> None:
 
     train_size = config.training.train_size
     test_size = config.training.test_size
-    assert train_size + test_size <= config.dataset.length, (
+    assert train_size + test_size == config.dataset.length, (
         f"train_size ({train_size}) + test_size ({test_size}) "
-        f"exceeds dataset length ({config.dataset.length})"
+        f"must equal dataset length ({config.dataset.length})"
     )
 
     train_dataset = Subset(full_dataset, range(train_size))
@@ -77,6 +76,14 @@ def main(config: DictConfig) -> None:
         test_dataset,
         batch_size=config.training.batch_size,
     )
+    unseen_dataloader = (
+        DataLoader(
+            unseen_dataset,
+            batch_size=config.training.batch_size,
+        )
+        if unseen_dataset
+        else None
+    )
 
     logger.info(
         f"Dataset: {config.dataset.length} total points, "
@@ -85,8 +92,7 @@ def main(config: DictConfig) -> None:
     )
 
     # Build model
-    param_dim = full_dataset.param_dim
-    model = setup_model(config, param_dim)
+    model = setup_model(config)
     model = model.to(device)
 
     logger.info("\n" + "=" * 80)
@@ -95,7 +101,9 @@ def main(config: DictConfig) -> None:
     logger.info(f"\n{model}")
     logger.info("\n" + "=" * 80)
     logger.info(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
-    logger.info(f"param_dim: {param_dim}, num_examples: {config.dataset.num_examples}")
+    logger.info(
+        f"param_dim: {config.model.stroke_param_dim}, num_examples: {config.dataset.num_examples}"
+    )
     logger.info("=" * 80 + "\n")
 
     # Optimizer and scheduler
@@ -152,7 +160,7 @@ def main(config: DictConfig) -> None:
         wandb.log(
             {
                 "model/total_parameters": sum(p.numel() for p in model.parameters()),
-                "model/param_dim": param_dim,
+                "model/param_dim": config.model.stroke_param_dim,
                 "model/num_examples": config.dataset.num_examples,
             },
             step=0,
@@ -163,6 +171,9 @@ def main(config: DictConfig) -> None:
     model, optimizer, train_dataloader, test_dataloader = accelerator.prepare(
         model, optimizer, train_dataloader, test_dataloader
     )
+    if unseen_dataloader is not None:
+        unseen_dataloader = accelerator.prepare(unseen_dataloader)
+
     checkpoint_frequency = config.training.get("checkpoint_frequency", None)
     if checkpoint_frequency is not None:
         assert checkpoint_frequency % config.wandb.test_interval == 0, (
@@ -175,9 +186,13 @@ def main(config: DictConfig) -> None:
         full_dataset.update_state(
             epoch=epoch, apply_augmentation=current_phase.apply_aug
         )
+        if unseen_dataset is not None:
+            unseen_dataset.update_state(
+                epoch=epoch, apply_augmentation=current_phase.apply_aug
+            )
 
         train_loss = train_epoch(
-            accelerator, model, stroke, train_dataloader, optimizer
+            accelerator, model, full_dataset, train_dataloader, optimizer
         )
         scheduler.step()
 
@@ -198,12 +213,20 @@ def main(config: DictConfig) -> None:
         test_loss = None
         if epoch % config.wandb.test_interval == 0:
             test_loss = evaluate(
-                model, stroke, test_dataloader, accelerator=accelerator
+                model, full_dataset, test_dataloader, accelerator=accelerator
             )
             wandb.log({"test_loss": test_loss}, step=epoch)
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
             )
+            if unseen_dataset is not None:
+                unseen_loss = evaluate(
+                    model, unseen_dataset, unseen_dataloader, accelerator=accelerator
+                )
+                wandb.log({"unseen_loss": unseen_loss}, step=epoch)
+                logger.info(
+                    f"Epoch {epoch+1}/{config.training.epochs} - Unseen Loss: {unseen_loss:.6f}"
+                )
 
         if accelerator.is_main_process and checkpoint_frequency is not None:
             if epoch % checkpoint_frequency == 0:
@@ -216,7 +239,6 @@ def main(config: DictConfig) -> None:
                         "config": OmegaConf.to_container(config, resolve=True),
                         "epoch": epoch,
                         "test_loss": test_loss,
-                        "param_dim": param_dim,
                     },
                     checkpoint_path,
                 )
@@ -224,9 +246,18 @@ def main(config: DictConfig) -> None:
 
     # Final evaluation
     logger.info("Running final evaluation...")
-    final_test_loss = evaluate(model, stroke, test_dataloader, accelerator=accelerator)
+    final_test_loss = evaluate(
+        model, full_dataset, test_dataloader, accelerator=accelerator
+    )
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final Test Loss: {final_test_loss:.6f}")
+
+    if unseen_dataloader is not None:
+        final_unseen_loss = evaluate(
+            model, unseen_dataset, unseen_dataloader, accelerator=accelerator
+        )
+        wandb.log({"final_unseen_loss": final_unseen_loss}, step=config.training.epochs)
+        logger.info(f"Final Unseen Loss: {final_unseen_loss:.6f}")
 
     # Save checkpoint
     if accelerator.is_main_process:
@@ -237,7 +268,6 @@ def main(config: DictConfig) -> None:
                 "config": OmegaConf.to_container(config, resolve=True),
                 "final_test_loss": final_test_loss,
                 "epoch": config.training.epochs,
-                "param_dim": param_dim,
             },
             model_path,
         )
