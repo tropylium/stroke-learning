@@ -17,7 +17,7 @@ def setup_stroke(config: DictConfig) -> Stroke:
     """
     if config.stroke_dataset:
         return get_stroke(OmegaConf.create(dict(config.stroke_dataset.stroke)))
-    return get_stroke(OmegaConf.create({"name": config.stroke}))
+    return get_stroke(OmegaConf.create({"name": config.stroke_type}))
 
 
 def setup_dataset(
@@ -37,7 +37,7 @@ def setup_dataset(
     if config.stroke_dataset:
         save_dir = Path(config.stroke_dataset.save_dir)
     else:
-        save_dir = Path(f"data/{config.stroke}")
+        save_dir = Path(f"data/{config.stroke_type}")
 
     return StrokeDataset.load_from_dir(save_dir, logger=logger, device=device)
 

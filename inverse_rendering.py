@@ -28,16 +28,15 @@ def main(config: DictConfig) -> None:
 
     logger.info(f"Output directory: {output_dir}")
 
-    # Instantiate stroke
-    stroke = setup_stroke(config)
-    logger.info(f"Using stroke: {stroke.config}")
-
     # Setup device
     device = torch.device(config.device if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
     logger.info(f"Storing dataset tensors on {device}")
     full_dataset = setup_dataset(config, logger, device=device)
+
+    stroke = full_dataset.config.stroke
+    logger.info(f"Using stroke: {stroke.config}")
 
     # Enrich config with full stroke dataset metadata (makes stroke_dataset.* available)
     config_dict = OmegaConf.to_container(config, resolve=True)
