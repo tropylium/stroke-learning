@@ -5,3 +5,4 @@ num_attention_heads: 8
 num_transformer_layers: 4
 feedforward_dim: 1024
 dropout: 0.1
+stroke_param_dim: 10

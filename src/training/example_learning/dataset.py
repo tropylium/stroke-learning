@@ -65,6 +65,7 @@ class ExampleLearningDataset(Dataset):
     def __init__(
         self,
         config: ExampleLearningDatasetConfig,
+        param_dim: int,
         logger: logging.Logger,
         device: torch.device = None,
         apply_augmentation: bool = False,
@@ -74,9 +75,9 @@ class ExampleLearningDataset(Dataset):
         """
         Args:
             config: Dataset configuration including embedded StrokeDatasetConfig(s).
+            param_dim: Number of stroke parameter dimensions (must be >= max stroke param_dim).
+                       Used as the padded width of all parameter tensors.
             logger: Logger for informational messages.
-            augmentation: Optional augmentation applied consistently to all param
-                          vectors in each data point.
             device: Device to store tensors on. If None, uses CPU. Pass the
                     training device when num_workers=0 to avoid transfer overhead.
             seed_hash: additional information to inject into rng seeds
@@ -86,7 +87,12 @@ class ExampleLearningDataset(Dataset):
         self.device = device if device is not None else torch.device("cpu")
 
         self.strokes = [dst.config.stroke for dst in self.config.stroke_datasets]
-        self.param_dim: int = max(stroke.param_dim() for stroke in self.strokes)
+        for stroke in self.strokes:
+            assert stroke.param_dim() <= param_dim, (
+                f"Stroke {stroke} has param_dim {stroke.param_dim()} "
+                f"which exceeds the configured param_dim {param_dim}."
+            )
+        self.param_dim: int = param_dim
 
         logger.info(
             f"ExampleDataset ready: {config.length} data points, "

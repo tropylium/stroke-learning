@@ -18,6 +18,13 @@ strokes:
 # custom dataset paths or when re-running from a saved config.
 stroke_datasets: []
 
+# Strokes that are not in the training set, but will be used for separate evaluation, testing generalization.
+unseen:
+  strokes: []
+  stroke_datasets: []
+  length: 1000
+
+
 # Dataset configuration
 dataset:
   num_examples: 10
@@ -31,7 +38,7 @@ dataset:
 training:
   epochs: 500 # technically redundant with phases, but kept for backwards compatibility
   batch_size: 64
-  learning_rate: 3e-3
+  learning_rate: 3e-4
   # Dataset splits (must sum to <= dataset.length)
   train_size: 9000
   test_size: 1000
