@@ -177,7 +177,7 @@ def main(config: DictConfig) -> None:
         )
 
         train_loss = train_epoch(
-            accelerator, model, stroke, train_dataloader, optimizer
+            accelerator, model, full_dataset, train_dataloader, optimizer
         )
         scheduler.step()
 
@@ -198,7 +198,7 @@ def main(config: DictConfig) -> None:
         test_loss = None
         if epoch % config.wandb.test_interval == 0:
             test_loss = evaluate(
-                model, stroke, test_dataloader, accelerator=accelerator
+                model, full_dataset, test_dataloader, accelerator=accelerator
             )
             wandb.log({"test_loss": test_loss}, step=epoch)
             logger.info(
@@ -224,7 +224,9 @@ def main(config: DictConfig) -> None:
 
     # Final evaluation
     logger.info("Running final evaluation...")
-    final_test_loss = evaluate(model, stroke, test_dataloader, accelerator=accelerator)
+    final_test_loss = evaluate(
+        model, full_dataset, test_dataloader, accelerator=accelerator
+    )
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final Test Loss: {final_test_loss:.6f}")
 

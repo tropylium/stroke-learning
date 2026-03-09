@@ -24,6 +24,7 @@ dataset:
   seed: 42
   image_size: 128
   image_type: RGBA
+  pad_value: -1.0
 
 # Training hyperparameters
 training:

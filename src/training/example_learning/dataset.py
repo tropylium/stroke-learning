@@ -13,6 +13,7 @@ import logging
 from typing import Literal
 
 import torch
+import torch.nn.functional as F
 from pydantic import BaseModel
 from torch.utils.data import Dataset
 
@@ -26,11 +27,21 @@ class ExampleLearningDatasetConfig(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True}
     name: Literal["example_learning"] = "example_learning"
-
     stroke_datasets: list[StrokeDataset]
+    pad_value: float = -1.0
     num_examples: int
     length: int
     seed: int
+
+
+def pad_params(params: torch.Tensor, param_dim: int, pad_value: float) -> torch.Tensor:
+    """
+    Pad a batch of params to param_dim using the given pad_value.
+    Assumes param_dim is at least as large as the number of params in the input.
+    """
+    return F.pad(
+        params, (0, param_dim - params.shape[1]), mode="constant", value=pad_value
+    )
 
 
 class ExampleLearningDataset(Dataset):
@@ -49,8 +60,6 @@ class ExampleLearningDataset(Dataset):
 
     Note:
         - RNG is seeded per index for reproducibility across epochs.
-        - Currently only a single stroke dataset is supported; the list API
-          is kept for forward compatibility with multi-stroke datasets.
     """
 
     def __init__(
@@ -72,15 +81,13 @@ class ExampleLearningDataset(Dataset):
                     training device when num_workers=0 to avoid transfer overhead.
             seed_hash: additional information to inject into rng seeds
         """
-        assert len(config.stroke_datasets) == 1, (
-            "Multi-stroke ExampleDataset is not yet supported. "
-            "Provide exactly one StrokeDatasetConfig."
-        )
 
         self.config = config
         self.device = device if device is not None else torch.device("cpu")
 
-        self.param_dim: int = self.config.stroke_datasets[0].config.stroke.param_dim()
+        self.strokes = [dst.config.stroke for dst in self.config.stroke_datasets]
+        self.param_dim: int = max(stroke.param_dim() for stroke in self.strokes)
+
         logger.info(
             f"ExampleDataset ready: {config.length} data points, "
             f"{config.num_examples} examples per point, param_dim={self.param_dim}"
@@ -118,10 +125,10 @@ class ExampleLearningDataset(Dataset):
         )
 
         # sample a random stroke dataset
-        idx = torch.randint(
+        stroke_idx = torch.randint(
             0, len(self.config.stroke_datasets), (1,), generator=per_item_rng
         ).item()
-        stroke_dataset = self.config.stroke_datasets[idx]
+        stroke_dataset = self.config.stroke_datasets[stroke_idx]
 
         n = self.config.num_examples + 1  # n-1 examples + 1 query
 
@@ -131,14 +138,27 @@ class ExampleLearningDataset(Dataset):
         # Gather params and images for all n samples
         params = stroke_dataset.stroke_param_tensors[indices]   # (n, param_dim)
         images = stroke_dataset.image_tensors[indices]           # (n, C, H, W)
+        mask = torch.ones_like(params, dtype=torch.bool)
+
+        padded_params = pad_params(params, self.param_dim, self.config.pad_value)
+        valid_param_mask = pad_params(mask, self.param_dim, 0)
 
         # randomly permute params across param dimension
         if self.apply_augmentation:
-            params = params[:, torch.randperm(params.shape[1], generator=per_item_rng)]
+            random_perm = torch.randperm(self.param_dim, generator=per_item_rng)
+            padded_params = padded_params[:, random_perm]
+            valid_param_mask = valid_param_mask[:, random_perm]
 
         example_images = images[:-1]    # (num_examples, C, H, W)
-        example_params = params[:-1]    # (num_examples, param_dim)
+        example_params = padded_params[:-1]  # (num_examples, param_dim)
         query_image = images[-1]        # (C, H, W)
-        query_params = params[-1]       # (param_dim,)
+        query_params = padded_params[-1]  # (param_dim,)
 
-        return example_images, example_params, query_image, query_params
+        return (
+            stroke_idx,
+            valid_param_mask[-1],
+            example_images,
+            example_params,
+            query_image,
+            query_params,
+        )

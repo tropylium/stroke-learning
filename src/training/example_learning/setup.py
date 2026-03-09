@@ -7,9 +7,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from src.strokes import StrokeDataset
 from src.training.example_learning.naive_transformer import (
-    NaiveTransformer,
-    NaiveTransformerConfig,
-)
+    NaiveTransformer, NaiveTransformerConfig)
 from src.training.utils import get_image_channels
 
 from .dataset import ExampleLearningDataset, ExampleLearningDatasetConfig
@@ -40,10 +38,6 @@ def setup_dataset(
         save_dirs = [entry.save_dir for entry in config.stroke_datasets]
     else:
         save_dirs = [f"data/{name}" for name in config.strokes]
-
-    assert len(save_dirs) == 1, (
-        f"Currently only one stroke dataset is supported, got {len(save_dirs)}."
-    )
 
     stroke_datasets = []
     for save_dir in save_dirs:
@@ -98,16 +92,51 @@ def setup_model(
     return NaiveTransformer(model_config)
 
 
-def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse_loss):
+def compute_loss(
+    dataset: ExampleLearningDataset,
+    predicted_params: torch.Tensor,
+    query_params: torch.Tensor,
+    stroke_indices: torch.Tensor,
+    valid_param_mask: torch.Tensor,
+) -> torch.Tensor:
+
+    strokes = dataset.strokes
+
+    loss = torch.tensor(0.0, device=predicted_params.device)
+    for stroke_idx in stroke_indices.unique():
+        stroke = strokes[stroke_idx]
+        stroke_select_mask = stroke_indices == stroke_idx
+        valid_stroke_param_mask = valid_param_mask[stroke_select_mask]
+
+        loss += (
+            F.mse_loss(
+                stroke.canonical_representation(
+                    predicted_params[stroke_select_mask][
+                        valid_stroke_param_mask
+                    ].reshape(-1, stroke.param_dim())
+                ),
+                stroke.canonical_representation(
+                    query_params[stroke_select_mask][valid_stroke_param_mask].reshape(
+                        -1, stroke.param_dim()
+                    )
+                ),
+                reduction="mean",
+            )
+            * stroke_select_mask.sum()
+        )
+    return loss / stroke_indices.shape[0]
+
+
+def train_epoch(accelerator, model, dataset, dataloader, optimizer):
     """Train model for one epoch (example learning).
 
-    Dataset yields (example_images, example_params, query_image, query_params).
+    Dataset yields (stroke_idxs, valid_param_mask, example_images, example_params, query_image, query_params).
     We combine example_images and query_image into the full image sequence that
     NaiveTransformer expects.
 
     Args:
         model: NaiveTransformer
-        stroke: Stroke instance (used for canonical representation of params)
+        dataset: ExampleLearningDataset
         dataloader: Training dataloader
         optimizer: Optimizer
         device: Training device
@@ -120,15 +149,25 @@ def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse
     total_loss = 0.0
     num_batches = 0
 
-    for example_images, example_params, query_image, query_params in dataloader:
+    for (
+        stroke_idxs,
+        valid_param_mask,
+        example_images,
+        example_params,
+        query_image,
+        query_params,
+    ) in dataloader:
         # Concatenate all images: (B, N+1, C, H, W)
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
 
         optimizer.zero_grad()
         predicted_params = model(images, example_params)
-        loss = loss_fn(
-            stroke.canonical_representation(predicted_params),
-            stroke.canonical_representation(query_params),
+        loss = compute_loss(
+            dataset,
+            predicted_params,
+            query_params,
+            stroke_idxs,
+            valid_param_mask,
         )
         accelerator.backward(loss)
         optimizer.step()
@@ -143,12 +182,12 @@ def train_epoch(accelerator, model, stroke, dataloader, optimizer, loss_fn=F.mse
 
 
 @torch.no_grad()
-def evaluate(model, stroke, dataloader, loss_fn=F.mse_loss, accelerator=None):
+def evaluate(model, dataset, dataloader, accelerator=None):
     """Evaluate model on a dataset (example learning).
 
     Args:
         model: NaiveTransformer
-        stroke: Stroke instance (used for canonical representation of params)
+        dataset: ExampleLearningDataset
         dataloader: Evaluation dataloader
         device: Training device
         loss_fn: Loss function (default: MSE)
@@ -160,12 +199,22 @@ def evaluate(model, stroke, dataloader, loss_fn=F.mse_loss, accelerator=None):
     total_loss = 0.0
     num_batches = 0
 
-    for example_images, example_params, query_image, query_params in dataloader:
+    for (
+        stroke_idxs,
+        valid_param_mask,
+        example_images,
+        example_params,
+        query_image,
+        query_params,
+    ) in dataloader:
         images = torch.cat([example_images, query_image.unsqueeze(1)], dim=1)
         predicted_params = model(images, example_params)
-        loss = loss_fn(
-            stroke.canonical_representation(predicted_params),
-            stroke.canonical_representation(query_params),
+        loss = compute_loss(
+            dataset,
+            predicted_params,
+            query_params,
+            stroke_idxs,
+            valid_param_mask,
         )
 
         total_loss += loss.item()
