@@ -60,9 +60,9 @@ def main(config: DictConfig) -> None:
 
     train_size = config.training.train_size
     test_size = config.training.test_size
-    assert train_size + test_size <= config.dataset.length, (
+    assert train_size + test_size == config.dataset.length, (
         f"train_size ({train_size}) + test_size ({test_size}) "
-        f"exceeds dataset length ({config.dataset.length})"
+        f"must equal dataset length ({config.dataset.length})"
     )
 
     train_dataset = Subset(full_dataset, range(train_size))

@@ -1,0 +1,7 @@
+name: "naive-transformer"
+embedding_dim: 256
+num_conv_layers: 3
+num_attention_heads: 8
+num_transformer_layers: 4
+feedforward_dim: 1024
+dropout: 0.1

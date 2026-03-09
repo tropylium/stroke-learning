@@ -1,5 +1,6 @@
 # Example Learning Training Configuration
 defaults:
+  - model: "naive-transformer/medium"
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -28,9 +29,9 @@ dataset:
 
 # Training hyperparameters
 training:
-  epochs: 1000 # technically redundant with phases, but kept for backwards compatibility
+  epochs: 500 # technically redundant with phases, but kept for backwards compatibility
   batch_size: 64
-  learning_rate: 0.0001
+  learning_rate: 3e-3
   # Dataset splits (must sum to <= dataset.length)
   train_size: 9000
   test_size: 1000
@@ -42,22 +43,13 @@ training:
         epochs: 50
         start_factor: 1e-3
     - name: "aug"
-      epochs: 900
+      epochs: 400
       apply_aug: true
       warmup:
         epochs: 100
         start_factor: 1e-3
   checkpoint_frequency: 100  # Save checkpoint every N epochs (starting at epoch 0). null to disable.
 
-
-# Model architecture parameters
-model:
-  embedding_dim: 256
-  num_conv_layers: 3
-  num_attention_heads: 8
-  num_transformer_layers: 4
-  feedforward_dim: 1024
-  dropout: 0.1
 
 # WandB configuration
 wandb:
