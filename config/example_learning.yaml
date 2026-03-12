@@ -38,6 +38,7 @@ dataset:
 training:
   epochs: 500 # technically redundant with phases, but kept for backwards compatibility
   batch_size: 64
+  compile: true
   learning_rate: 3e-4
   # Dataset splits (must sum to <= dataset.length)
   train_size: 9000
