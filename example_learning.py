@@ -3,6 +3,7 @@ import logging
 import hydra
 import torch
 from accelerate import Accelerator
+from accelerate.utils import TorchDynamoPlugin
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, Subset
 
@@ -25,7 +26,13 @@ def get_current_phase(epoch: int, phases: list[DictConfig]) -> tuple[int, DictCo
 
 @hydra.main(version_base=None, config_path="config", config_name="example_learning")
 def main(config: DictConfig) -> None:
-    accelerator = Accelerator()
+    accelerator = Accelerator(
+        dynamo_plugin=(
+            TorchDynamoPlugin(backend="inductor", mode="default")
+            if config.training.compile
+            else None
+        ),
+    )
     device = accelerator.device
 
     if accelerator.is_main_process:
