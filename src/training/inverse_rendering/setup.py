@@ -149,6 +149,7 @@ def evaluate(model, stroke: Stroke, dataloader, device, loss_fn=F.mse_loss):
 
 def load_checkpoint(
     run_dir: Path,
+    logger: logging.Logger,
     checkpoint_name: str = "final_model.pt",
     device: torch.device = torch.device("cpu"),
 ):
@@ -182,7 +183,8 @@ def load_checkpoint(
     config = OmegaConf.load(config_path)
 
     # Setup stroke from config
-    stroke = setup_stroke(config)
+    stroke_dataset = setup_dataset(config, logger)
+    stroke = stroke_dataset.config.stroke
 
     # Setup model from config
     model = setup_model(stroke, config)
@@ -197,4 +199,4 @@ def load_checkpoint(
     model = model.to(device)
     model.eval()
 
-    return config, stroke, model, checkpoint
+    return config, stroke_dataset, model, checkpoint

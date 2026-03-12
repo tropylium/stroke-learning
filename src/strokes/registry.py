@@ -6,7 +6,9 @@ from omegaconf import DictConfig
 
 from .circle import Circle
 from .line import Line
+from .pixel import Pixel
 from .rectangle import Rectangle
+from .simple_gradient import SimpleGradient
 from .stroke import Stroke
 from .triangle import Triangle
 
@@ -16,6 +18,8 @@ REGISTRY: dict[str, Type[Stroke]] = {
     "rectangle": Rectangle,
     "line": Line,
     "triangle": Triangle,
+    "pixel": Pixel,
+    "simple_gradient": SimpleGradient,
 }
 
 
