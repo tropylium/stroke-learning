@@ -135,7 +135,7 @@ def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
     model.eval()
     total_loss = 0.0
     num_batches = 0
-    
+
     for inputs, targets in dataloader:
         inputs = inputs.to(device)
         targets = targets.to(device)
@@ -143,5 +143,59 @@ def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
         loss = loss_fn(outputs, targets)
         total_loss += loss.item()
         num_batches += 1
-    
+
     return total_loss / num_batches
+
+
+def partial_shuffle(
+    tensor: torch.Tensor,
+    generator: torch.Generator,
+    dim: int = 0,
+    shuffle_count: int = None,
+) -> torch.Tensor:
+    """
+    Partially shuffle a tensor along a given dimension.
+
+    Selects shuffle_count positions uniformly at random along `dim`, permutes
+    them among themselves, and leaves the remaining positions untouched.
+    When shuffle_count equals the size of `dim`, this is a full shuffle.
+
+    Args:
+        tensor: Tensor to shuffle. Not modified in place.
+        generator: RNG used for reproducibility.
+        dim: Dimension along which to shuffle (default: 0).
+        shuffle_count: Number of positions to permute. Defaults to full shuffle
+                       (all positions along `dim`).
+
+    Returns:
+        New tensor with the same shape as `tensor`, with shuffle_count positions
+        along `dim` permuted in place.
+    """
+    n = tensor.shape[dim]
+    if shuffle_count is None:
+        shuffle_count = n
+
+    device = tensor.device
+
+    # Select which positions to permute: shuffle a bool mask of shape (n,)
+    # with shuffle_count True values, then randomly place those True values
+    selector = torch.zeros(n, dtype=torch.bool)
+    selector[:shuffle_count] = True
+    selector = selector[torch.randperm(n, generator=generator)]
+
+    # Permute the selected positions among themselves
+    perm = torch.randperm(shuffle_count, generator=generator)
+
+    # Move index tensors to the same device as the input tensor before use
+    selected_indices = selector.nonzero(as_tuple=True)[0].to(device)  # (shuffle_count,)
+    perm = perm.to(device)
+
+    # Use index_select / index_copy for generality across arbitrary dims
+    selected_values = torch.index_select(
+        tensor, dim, selected_indices
+    )  # (..., shuffle_count, ...)
+    permuted_values = torch.index_select(
+        selected_values, dim, perm
+    )  # same shape, permuted order
+
+    return torch.index_copy(tensor, dim, selected_indices, permuted_values)

@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from torch.utils.data import Dataset
 
 from src.strokes import StrokeDataset
+from src.training.utils import partial_shuffle
 
 
 class ExampleLearningDatasetConfig(BaseModel):
@@ -69,6 +70,7 @@ class ExampleLearningDataset(Dataset):
         logger: logging.Logger,
         device: torch.device = None,
         apply_augmentation: bool = False,
+        max_perm_count: int = None,
         epoch: int = 0,
         seed_hash: int = None,
     ):
@@ -106,14 +108,25 @@ class ExampleLearningDataset(Dataset):
         )
         self.epoch = epoch
         self.apply_augmentation = apply_augmentation
+        self.max_perm_count = (
+            max_perm_count if max_perm_count is not None else self.param_dim
+        )
 
     def update_state(
-        self, epoch: int | None = None, apply_augmentation: bool | None = None
+        self,
+        epoch: int | None = None,
+        apply_augmentation: bool | None = None,
+        max_perm_count: int | None = None,
     ):
         if epoch is not None:
             self.epoch = epoch
         if apply_augmentation is not None:
             self.apply_augmentation = apply_augmentation
+        if max_perm_count is not None:
+            assert (
+                0 <= max_perm_count <= self.param_dim
+            ), "max_perm_count must be between 0 and param_dim"
+            self.max_perm_count = max_perm_count
 
     def __len__(self) -> int:
         return self.config.length
@@ -149,11 +162,19 @@ class ExampleLearningDataset(Dataset):
         padded_params = pad_params(params, self.param_dim, self.config.pad_value)
         valid_param_mask = pad_params(mask, self.param_dim, 0)
 
-        # randomly permute params across param dimension
+        # randomly permute params across param dimension, applying the same
+        # permutation to the validity mask so they stay in sync
         if self.apply_augmentation:
-            random_perm = torch.randperm(self.param_dim, generator=per_item_rng)
-            padded_params = padded_params[:, random_perm]
-            valid_param_mask = valid_param_mask[:, random_perm]
+            perm_count = self.max_perm_count
+            # Stack along a new leading dim so both tensors share one RNG call
+            stacked = torch.stack(
+                [padded_params, valid_param_mask.float()]
+            )  # (2, n, param_dim)
+            stacked = partial_shuffle(
+                stacked, per_item_rng, dim=2, shuffle_count=perm_count
+            )
+            padded_params = stacked[0]
+            valid_param_mask = stacked[1].bool()
 
         example_images = images[:-1]    # (num_examples, C, H, W)
         example_params = padded_params[:-1]  # (num_examples, param_dim)

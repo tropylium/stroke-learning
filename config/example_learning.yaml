@@ -53,8 +53,9 @@ training:
     - name: "aug"
       epochs: 400
       apply_aug: true
+      ramp_aug_epochs: 200
       warmup:
-        epochs: 100
+        epochs: 200
         start_factor: 1e-3
   checkpoint_frequency: 100  # Save checkpoint every N epochs (starting at epoch 0). null to disable.
 

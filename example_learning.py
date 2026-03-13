@@ -17,11 +17,14 @@ from src.training.example_learning import (
 from src.training.utils import setup_logging, setup_output_dir
 
 
-def get_current_phase(epoch: int, phases: list[DictConfig]) -> tuple[int, DictConfig]:
+def get_current_phase(
+    epoch: int, phases: list[DictConfig]
+) -> tuple[int, int, DictConfig]:
     for i, phase in enumerate(phases):
-        if epoch < sum(phase.epochs for phase in phases[: i + 1]):
-            return i, phase
-    return len(phases) - 1, phases[-1]
+        prior_sum = sum(phase.epochs for phase in phases[:i])
+        if epoch < prior_sum + phase.epochs:
+            return i, epoch - prior_sum, phase
+    return len(phases) - 1, epoch - sum(phase.epochs for phase in phases), phases[-1]
 
 
 @hydra.main(version_base=None, config_path="config", config_name="example_learning")
@@ -189,13 +192,37 @@ def main(config: DictConfig) -> None:
         )
 
     for epoch in range(config.training.epochs):
-        phase_idx, current_phase = get_current_phase(epoch, phases)
+        phase_idx, phase_progress, current_phase = get_current_phase(epoch, phases)
+        ramp_aug_epochs = current_phase.get("ramp_aug_epochs", None)
+        if (
+            current_phase.apply_aug
+            and ramp_aug_epochs
+            and phase_progress < ramp_aug_epochs
+        ):
+            max_perm_count = (
+                int(
+                    (phase_progress + 1)
+                    / ramp_aug_epochs
+                    * (full_dataset.param_dim - 2)
+                )
+                + 2
+            )
+        else:
+            if not current_phase.apply_aug:
+                max_perm_count = 0
+            else:
+                max_perm_count = full_dataset.param_dim
+
         full_dataset.update_state(
-            epoch=epoch, apply_augmentation=current_phase.apply_aug
+            epoch=epoch,
+            apply_augmentation=current_phase.apply_aug,
+            max_perm_count=max_perm_count,
         )
         if unseen_dataset is not None:
             unseen_dataset.update_state(
-                epoch=epoch, apply_augmentation=current_phase.apply_aug
+                epoch=epoch,
+                apply_augmentation=current_phase.apply_aug,
+                max_perm_count=max_perm_count,
             )
 
         train_loss = train_epoch(
@@ -210,6 +237,7 @@ def main(config: DictConfig) -> None:
                     "lr": scheduler.get_last_lr()[0],
                     "phase": current_phase.name,
                     "phase_idx": phase_idx,
+                    "max_perm_count": max_perm_count,
                 },
                 step=epoch,
             )
