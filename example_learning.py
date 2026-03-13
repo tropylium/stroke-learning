@@ -5,7 +5,7 @@ import torch
 from accelerate import Accelerator
 from accelerate.utils import TorchDynamoPlugin
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
 import wandb
 from src.training.example_learning import (
@@ -54,7 +54,7 @@ def main(config: DictConfig) -> None:
     # Build dataset
     logger.info("Setting up dataset...")
     logger.info(f"Storing underlying StrokeDataset tensors on {device}")
-    full_dataset, unseen_dataset = setup_dataset(
+    train_dataset, test_dataset, unseen_dataset = setup_dataset(
         config, logger, device=device, seed_hash=accelerator.process_index
     )
 
@@ -62,20 +62,10 @@ def main(config: DictConfig) -> None:
         config_path = output_dir / "config.yaml"
         config_dict = OmegaConf.to_container(config, resolve=True)
         config_dict["stroke_datasets"] = [
-            sd.config.to_dict() for sd in full_dataset.config.stroke_datasets
+            sd.config.to_dict() for sd in train_dataset.config.stroke_datasets
         ]
         OmegaConf.save(OmegaConf.create(config_dict), config_path)
         logger.info(f"Config saved to {config_path}")
-
-    train_size = config.training.train_size
-    test_size = config.training.test_size
-    assert train_size + test_size == config.dataset.length, (
-        f"train_size ({train_size}) + test_size ({test_size}) "
-        f"must equal dataset length ({config.dataset.length})"
-    )
-
-    train_dataset = Subset(full_dataset, range(train_size))
-    test_dataset = Subset(full_dataset, range(train_size, train_size + test_size))
 
     train_dataloader = DataLoader(
         train_dataset,
@@ -96,8 +86,7 @@ def main(config: DictConfig) -> None:
     )
 
     logger.info(
-        f"Dataset: {config.dataset.length} total points, "
-        f"{train_size} train, {test_size} test, "
+        f"Dataset: {config.training.train_size} train, {config.training.test_size} test, "
         f"{config.dataset.num_examples} examples per point"
     )
 
@@ -203,7 +192,7 @@ def main(config: DictConfig) -> None:
                 int(
                     (phase_progress + 1)
                     / ramp_aug_epochs
-                    * (full_dataset.param_dim - 2)
+                    * (train_dataset.param_dim - 2)
                 )
                 + 2
             )
@@ -211,22 +200,25 @@ def main(config: DictConfig) -> None:
             if not current_phase.apply_aug:
                 max_perm_count = 0
             else:
-                max_perm_count = full_dataset.param_dim
+                max_perm_count = train_dataset.param_dim
 
-        full_dataset.update_state(
+        train_dataset.update_state(
             epoch=epoch,
+            apply_augmentation=current_phase.apply_aug,
+            max_perm_count=max_perm_count,
+        )
+        test_dataset.update_state(
             apply_augmentation=current_phase.apply_aug,
             max_perm_count=max_perm_count,
         )
         if unseen_dataset is not None:
             unseen_dataset.update_state(
-                epoch=epoch,
                 apply_augmentation=current_phase.apply_aug,
                 max_perm_count=max_perm_count,
             )
 
         train_loss = train_epoch(
-            accelerator, model, full_dataset, train_dataloader, optimizer
+            accelerator, model, train_dataset, train_dataloader, optimizer
         )
         scheduler.step()
 
@@ -248,7 +240,7 @@ def main(config: DictConfig) -> None:
         test_loss = None
         if epoch % config.wandb.test_interval == 0:
             test_loss = evaluate(
-                model, full_dataset, test_dataloader, accelerator=accelerator
+                model, test_dataset, test_dataloader, accelerator=accelerator
             )
             wandb.log({"test_loss": test_loss}, step=epoch)
             logger.info(
@@ -269,7 +261,7 @@ def main(config: DictConfig) -> None:
                 torch.save(
                     {
                         "model_state_dict": accelerator.unwrap_model(
-                            model
+                            model, keep_torch_compile=False
                         ).state_dict(),
                         "config": OmegaConf.to_container(config, resolve=True),
                         "epoch": epoch,
@@ -282,7 +274,7 @@ def main(config: DictConfig) -> None:
     # Final evaluation
     logger.info("Running final evaluation...")
     final_test_loss = evaluate(
-        model, full_dataset, test_dataloader, accelerator=accelerator
+        model, test_dataset, test_dataloader, accelerator=accelerator
     )
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final Test Loss: {final_test_loss:.6f}")
@@ -299,7 +291,9 @@ def main(config: DictConfig) -> None:
         model_path = output_dir / "final_model.pt"
         torch.save(
             {
-                "model_state_dict": accelerator.unwrap_model(model).state_dict(),
+                "model_state_dict": accelerator.unwrap_model(
+                    model, keep_torch_compile=False
+                ).state_dict(),
                 "config": OmegaConf.to_container(config, resolve=True),
                 "final_test_loss": final_test_loss,
                 "epoch": config.training.epochs,
