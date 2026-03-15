@@ -31,6 +31,31 @@ def composite(canvas: torch.Tensor, stroke_rgba: torch.Tensor) -> torch.Tensor:
     return canvas * (1 - alpha) + rgb * alpha
 
 
+def apply_strokes(
+    action: torch.Tensor,
+    canvas: torch.Tensor,
+    renderer,
+    strokes_per_step: int,
+    param_dim: int,
+) -> torch.Tensor:
+    """Apply strokes_per_step strokes from action onto canvas.
+
+    Args:
+        action: (B, strokes_per_step * param_dim) float [0, 1]
+        canvas: (B, 3, H, W) float [0, 1]
+        renderer: NeuralRenderer or ClassicalRenderer
+        strokes_per_step: number of strokes per action
+        param_dim: dimensionality of a single stroke's parameters
+
+    Returns:
+        (B, 3, H, W) updated canvas
+    """
+    for i in range(strokes_per_step):
+        params = action[:, i * param_dim : (i + 1) * param_dim]
+        canvas = composite(canvas, renderer(params))
+    return canvas
+
+
 class NeuralRenderer:
     """Differentiable renderer wrapping a pretrained StrokeCNN.
 
