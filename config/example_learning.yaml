@@ -28,11 +28,11 @@ unseen:
 # Dataset configuration
 dataset:
   num_examples: 10
-  length: 10000
   seed: 42
   image_size: 128
   image_type: RGBA
   pad_value: -1.0
+  aug_pool_size: 100
 
 # Training hyperparameters
 training:
@@ -40,7 +40,6 @@ training:
   batch_size: 64
   compile: true
   learning_rate: 3e-4
-  # Dataset splits (must sum to <= dataset.length)
   train_size: 9000
   test_size: 1000
   phases:
@@ -53,6 +52,7 @@ training:
     - name: "aug"
       epochs: 400
       apply_aug: true
+      ramp_aug_epochs: 200
       warmup:
         epochs: 100
         start_factor: 1e-3

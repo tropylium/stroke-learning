@@ -13,13 +13,20 @@ from src.training.utils import get_image_channels
 from .dataset import ExampleLearningDataset, ExampleLearningDatasetConfig
 
 
+_TEST_SEED_HASH_OFFSET = 999_331
+
+
 def setup_dataset(
     config: DictConfig,
     logger: logging.Logger,
     device: torch.device = None,
     seed_hash: int = None,
-) -> tuple[ExampleLearningDataset, ExampleLearningDataset | None]:
-    """Load ExampleLearningDataset from stroke dataset directories.
+) -> tuple[ExampleLearningDataset, ExampleLearningDataset, ExampleLearningDataset | None]:
+    """Load train, test, and (optionally) unseen ExampleLearningDatasets.
+
+    Train and test datasets share the same underlying StrokeDataset objects
+    (aliased, no double loading) but use different perm pools via diverged
+    seed hashes.
 
     Stroke directories are resolved in priority order:
       1. config.stroke_datasets (list of dicts with save_dir + metadata) — used when
@@ -28,27 +35,29 @@ def setup_dataset(
          "data/{name}".
 
     Args:
-        config: Full Hydra config (uses config.strokes / config.stroke_datasets
-                and config.dataset)
+        config: Full Hydra config (uses config.strokes / config.stroke_datasets,
+                config.dataset, and config.training.{train_size,test_size})
         logger: Logger instance
         device: Device to store underlying StrokeDataset tensors on. Pass the
                 training device to avoid transfer overhead.
+        seed_hash: Process-level seed offset (e.g. accelerator.process_index).
+                   The test dataset uses seed_hash + _TEST_SEED_HASH_OFFSET so
+                   its perm pool diverges from training.
     """
-    def load_stroke_datasets(config: DictConfig) -> list[StrokeDataset]:
-        if config.stroke_datasets:
-            save_dirs = [entry.save_dir for entry in config.stroke_datasets]
+    def load_stroke_datasets(cfg: DictConfig) -> list[StrokeDataset]:
+        if cfg.stroke_datasets:
+            save_dirs = [entry.save_dir for entry in cfg.stroke_datasets]
         else:
-            save_dirs = [f"data/{name}" for name in config.strokes]
+            save_dirs = [f"data/{name}" for name in cfg.strokes]
 
-        stroke_datasets = []
+        datasets = []
         for save_dir in save_dirs:
-            stroke_datasets.append(
+            datasets.append(
                 StrokeDataset.load_from_dir(
                     Path(save_dir), logger=logger, device=device
                 )
             )
-
-        return stroke_datasets
+        return datasets
 
     stroke_datasets = load_stroke_datasets(config)
     unseen_stroke_datasets = (
@@ -76,22 +85,42 @@ def setup_dataset(
             f"stroke '{ds.config.stroke}' which requires param_dim={actual_dim}."
         )
 
-    dataset_config = ExampleLearningDatasetConfig(
-        stroke_datasets=stroke_datasets,
+    shared_dataset_kwargs = dict(
+        stroke_datasets=stroke_datasets,  # aliased — no double loading
         num_examples=config.dataset.num_examples,
-        length=config.dataset.length,
         seed=config.dataset.seed,
+        aug_pool_size=config.dataset.aug_pool_size,
     )
 
-    return ExampleLearningDataset(
-        dataset_config, param_dim=model_param_dim, logger=logger, seed_hash=seed_hash
-    ), (
+    test_seed_hash = (seed_hash if seed_hash is not None else 0) + _TEST_SEED_HASH_OFFSET
+
+    train_dataset = ExampleLearningDataset(
+        ExampleLearningDatasetConfig(
+            **shared_dataset_kwargs,
+            length=config.training.train_size,
+        ),
+        param_dim=model_param_dim,
+        logger=logger,
+        seed_hash=seed_hash,
+    )
+    test_dataset = ExampleLearningDataset(
+        ExampleLearningDatasetConfig(
+            **shared_dataset_kwargs,
+            length=config.training.test_size,
+        ),
+        param_dim=model_param_dim,
+        logger=logger,
+        seed_hash=test_seed_hash,
+    )
+
+    unseen_dataset = (
         ExampleLearningDataset(
             ExampleLearningDatasetConfig(
                 stroke_datasets=unseen_stroke_datasets,
                 num_examples=config.dataset.num_examples,
                 length=config.unseen.length,
                 seed=config.dataset.seed,
+                aug_pool_size=config.dataset.aug_pool_size,
             ),
             param_dim=model_param_dim,
             logger=logger,
@@ -100,6 +129,8 @@ def setup_dataset(
         if unseen_stroke_datasets
         else None
     )
+
+    return train_dataset, test_dataset, unseen_dataset
 
 
 def setup_model(config: DictConfig) -> NaiveTransformer:
