@@ -1,0 +1,43 @@
+# RL Painting Training Configuration
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Optional run name (used in output directory: {timestamp}_{name})
+name: ""
+
+# Path to a pretrained stroke_rendering run directory.
+# The StrokeCNN from that run is used as the differentiable renderer.
+# Example: output/stroke_rendering/2026-03-15--17-25-27_canonical-circle
+stroke_renderer_run: ""
+
+dataset:
+  canvas_size: 128
+  data_dir: "data/mnist"
+
+env:
+  batch_size: 64
+  max_steps: 20
+  strokes_per_step: 1   # action_dim = strokes_per_step * stroke_param_dim
+
+# Number of episodes to run (random policy demo)
+num_episodes: 100
+
+wandb:
+  disabled: false
+  project: "stroke-learning|rl-painting"
+  entity: null
+  name: null
+  tags: []
+  log_interval: 1       # Log metrics every N episodes
+  vis_interval: 10      # Log canvas visualisation every N episodes
+
+device: "cuda"
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
