@@ -16,6 +16,8 @@ import wandb
 from src.training.rl_painting import (
     DDPG,
     DDPGConfig,
+    DiscriminatorConfig,
+    GANReward,
     NeuralRenderer,
     PaintEnv,
     PaintEnvConfig,
@@ -95,11 +97,23 @@ def main(config: DictConfig) -> None:
         target_images=target_images,
         device=device,
     )
+
+    gan_reward = None
+    if config.discriminator.enabled:
+        disc_config = DiscriminatorConfig(
+            gradient_penalty_lambda=config.discriminator.gradient_penalty_lambda,
+            lr=config.discriminator.lr,
+            tau=config.discriminator.tau,
+        )
+        gan_reward = GANReward(disc_config, device)
+        logger.info("WGAN discriminator reward enabled")
+
     agent = DDPG(
         config=ddpg_config,
         env_config=env_config,
         renderer=neural_renderer,
         device=device,
+        gan_reward=gan_reward,
     )
 
     action_dim = env_config.strokes_per_step * param_dim
@@ -156,41 +170,41 @@ def main(config: DictConfig) -> None:
             episode_reward += reward
 
         # Policy updates
-        policy_loss = critic_loss = None
+        update_metrics: dict = {}
         if not warming_up:
             for _ in range(updates_per_ep):
                 result = agent.update()
                 if result is not None:
-                    policy_loss, critic_loss = result
+                    update_metrics = result  # keep last update's metrics
 
         # Logging
         if episode % config.wandb.log_interval == 0:
             mean_reward = episode_reward.mean().item()
-            log_dict = {"episode_reward": mean_reward, "episode": episode}
-            if policy_loss is not None:
-                log_dict["policy_loss"] = policy_loss
-                log_dict["critic_loss"] = critic_loss
+            log_dict = {
+                "episode_reward": mean_reward,
+                "episode": episode,
+                **update_metrics,
+            }
             wandb.log(log_dict, step=episode)
             status = "warmup" if warming_up else "training"
+            extra = "  ".join(f"{k}={v:.4f}" for k, v in update_metrics.items())
             logger.info(
                 f"[{status}] Episode {episode+1}/{num_episodes} — "
-                f"reward={mean_reward:.4f}"
-                + (
-                    f"  policy={policy_loss:.4f}  critic={critic_loss:.4f}"
-                    if policy_loss is not None
-                    else ""
-                )
+                f"reward={mean_reward:.4f}" + (f"  {extra}" if extra else "")
             )
 
         # Visualisation
         if episode % config.wandb.vis_interval == 0:
-            n_vis = min(8, env_config.batch_size)
+            n_vis = min(4, env_config.batch_size)
             canvas_grid = vutils.make_grid(env.canvas[:n_vis].clamp(0, 1), nrow=n_vis)
             target_grid = vutils.make_grid(env.target[:n_vis].clamp(0, 1), nrow=n_vis)
-            # wandb.log({
-            #     "canvas": wandb.Image(canvas_grid.permute(1, 2, 0).cpu().numpy()),
-            #     "target": wandb.Image(target_grid.permute(1, 2, 0).cpu().numpy()),
-            # }, step=episode)
+            wandb.log(
+                {
+                    "canvas": wandb.Image(canvas_grid.permute(1, 2, 0).cpu().numpy()),
+                    "target": wandb.Image(target_grid.permute(1, 2, 0).cpu().numpy()),
+                },
+                step=episode,
+            )
 
         # Checkpoint
         if (episode + 1) % checkpoint_every == 0:

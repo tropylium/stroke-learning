@@ -16,12 +16,12 @@ dataset:
   data_dir: "data/mnist"
 
 env:
-  batch_size: 64
-  max_steps: 5
+  batch_size: 128
+  max_steps: 10
   strokes_per_step: 1   # action_dim = strokes_per_step * stroke_param_dim
 
 training:
-  num_episodes: 1000
+  num_episodes: 2500
   warmup_episodes: 50         # episodes of random actions before updates begin
   updates_per_episode: 10     # gradient update steps per episode
   checkpoint_interval: 100    # save model every N episodes
@@ -37,6 +37,12 @@ ddpg:
   critic_lr: 3.0e-4
   noise_std: 0.1
 
+discriminator:
+  enabled: true
+  gradient_penalty_lambda: 10.0
+  lr: 3.0e-4
+  tau: 0.001
+
 wandb:
   disabled: false
   project: "stroke-learning|rl-painting"
@@ -44,7 +50,7 @@ wandb:
   name: null
   tags: []
   log_interval: 1             # log metrics every N episodes
-  vis_interval: 10            # log canvas visualisation every N episodes
+  vis_interval: 50            # log canvas visualisation every N episodes
 
 device: "cuda"
 
