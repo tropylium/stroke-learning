@@ -100,6 +100,9 @@ def main(config: DictConfig) -> None:
 
     # Setup optimizer
     optimizer = torch.optim.Adam(model.parameters(), lr=config.training.learning_rate)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=config.training.epochs
+    )
 
     # Initialize WandB (after all initialization is complete to avoid logging failed runs)
     wandb_disabled = config.wandb.get("disabled", False)
@@ -137,7 +140,7 @@ def main(config: DictConfig) -> None:
     # Training loop
     logger.info(f"Starting training for {config.training.epochs} epochs...")
     for epoch in range(config.training.epochs):
-        train_loss = train_epoch(model, train_dataloader, optimizer, device)
+        train_loss = train_epoch(model, train_dataloader, optimizer, scheduler, device)
 
         # Log training loss
         if epoch % config.wandb.log_interval == 0:

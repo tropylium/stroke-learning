@@ -85,17 +85,18 @@ def setup_output_dir(task_name: str, run_name: str = "") -> Path:
     return output_dir
 
 
-def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
+def train_epoch(model, dataloader, optimizer, scheduler, device, loss_fn=F.mse_loss):
     """
     Train model for one epoch.
-    
+
     Args:
         model: PyTorch model
         dataloader: Training dataloader
         optimizer: Optimizer
+        scheduler: Learning rate scheduler
         device: Device (cpu or cuda)
         loss_fn: Loss function (default: MSE)
-    
+
     Returns:
         Average loss for the epoch
     """
@@ -115,6 +116,7 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
         total_loss += loss.item()
         num_batches += 1
 
+    scheduler.step()
     return total_loss / num_batches
 
 

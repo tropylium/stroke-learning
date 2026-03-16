@@ -9,6 +9,7 @@ from .line import Line
 from .pixel import Pixel
 from .rectangle import Rectangle
 from .simple_gradient import SimpleGradient
+from .solid_line import SolidLine
 from .stroke import Stroke
 from .triangle import Triangle
 
@@ -20,6 +21,7 @@ REGISTRY: dict[str, Type[Stroke]] = {
     "triangle": Triangle,
     "pixel": Pixel,
     "simple_gradient": SimpleGradient,
+    "solid_line": SolidLine,
 }
 
 

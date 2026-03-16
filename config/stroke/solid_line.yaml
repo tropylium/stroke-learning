@@ -1,0 +1,2 @@
+name: "solid_line"
+break_symmetry: "none"  # Options: "none", "left", "right"
