@@ -8,7 +8,6 @@ Coordinate channels are precomputed once and appended to all network inputs,
 providing spatial awareness without any runtime overhead.
 """
 
-import copy
 from pathlib import Path
 from typing import Literal
 
@@ -84,9 +83,12 @@ class DDPG:
         self.actor  = Actor(actor_cfg).to(device)
         self.critic = Critic(critic_cfg).to(device)
 
-        # Target networks: hard-copy, then frozen (updated only via soft update)
-        self.actor_target  = copy.deepcopy(self.actor)
-        self.critic_target = copy.deepcopy(self.critic)
+        # Target networks: fresh instances with weights copied, then frozen
+        # (deepcopy fails on weight_norm parameters; recreate + load_state_dict instead)
+        self.actor_target  = Actor(actor_cfg).to(device)
+        self.critic_target = Critic(critic_cfg).to(device)
+        self.actor_target.load_state_dict(self.actor.state_dict())
+        self.critic_target.load_state_dict(self.critic.state_dict())
         for p in self.actor_target.parameters():
             p.requires_grad_(False)
         for p in self.critic_target.parameters():
@@ -205,12 +207,8 @@ class DDPG:
         """Load actor and critic weights from a directory."""
         self.actor.load_state_dict(torch.load(path / "actor.pt",  map_location=self.device, weights_only=True))
         self.critic.load_state_dict(torch.load(path / "critic.pt", map_location=self.device, weights_only=True))
-        self.actor_target  = copy.deepcopy(self.actor)
-        self.critic_target = copy.deepcopy(self.critic)
-        for p in self.actor_target.parameters():
-            p.requires_grad_(False)
-        for p in self.critic_target.parameters():
-            p.requires_grad_(False)
+        self.actor_target.load_state_dict(self.actor.state_dict())
+        self.critic_target.load_state_dict(self.critic.state_dict())
 
     # ------------------------------------------------------------------
     # Internal helpers

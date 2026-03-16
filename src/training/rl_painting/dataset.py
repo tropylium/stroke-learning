@@ -28,11 +28,13 @@ def load_mnist(
     if split not in ("train", "test"):
         raise ValueError(f"split must be 'train' or 'test', got {split!r}")
 
-    transform = T.Compose([
-        T.Resize((canvas_size, canvas_size), antialias=True),
-        T.ToImage(),
-        T.ToDtype(torch.float32, scale=True),
-    ])
+    transform = T.Compose(
+        [
+            T.Resize((canvas_size, canvas_size), antialias=True),
+            T.ToImage(),
+            T.ToDtype(torch.float32, scale=True),
+        ]
+    )
 
     dataset = MNIST(
         root=str(data_dir),

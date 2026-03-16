@@ -9,7 +9,6 @@ name: ""
 
 # Path to a pretrained stroke_rendering run directory.
 # The StrokeCNN from that run is used as the differentiable renderer.
-# Example: output/stroke_rendering/2026-03-15--17-25-27_canonical-circle
 stroke_renderer_run: ""
 
 dataset:
@@ -18,11 +17,25 @@ dataset:
 
 env:
   batch_size: 64
-  max_steps: 20
+  max_steps: 5
   strokes_per_step: 1   # action_dim = strokes_per_step * stroke_param_dim
 
-# Number of episodes to run (random policy demo)
-num_episodes: 100
+training:
+  num_episodes: 1000
+  warmup_episodes: 50         # episodes of random actions before updates begin
+  updates_per_episode: 10     # gradient update steps per episode
+  checkpoint_interval: 100    # save model every N episodes
+
+ddpg:
+  actor_depth: 18
+  critic_depth: 18
+  tau: 0.001
+  discount: 0.7737809375      # 0.95^5
+  batch_size: 64
+  buffer_capacity: 10000
+  actor_lr: 1.0e-3
+  critic_lr: 3.0e-4
+  noise_std: 0.1
 
 wandb:
   disabled: false
@@ -30,8 +43,8 @@ wandb:
   entity: null
   name: null
   tags: []
-  log_interval: 1       # Log metrics every N episodes
-  vis_interval: 10      # Log canvas visualisation every N episodes
+  log_interval: 1             # log metrics every N episodes
+  vis_interval: 10            # log canvas visualisation every N episodes
 
 device: "cuda"
 
