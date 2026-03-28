@@ -14,8 +14,11 @@ wheels/
 
 # Output
 output/
+output
 scratch/
+scratch
 wandb/
+wandb
 
 # Data
 data
