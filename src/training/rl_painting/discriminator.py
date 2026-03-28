@@ -121,17 +121,25 @@ class GANReward:
         self._soft_update()
         return D_fake.mean().item(), D_real.mean().item(), gp.item()
 
-    def reward(self, canvas: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Score a canvas using the stable target discriminator.
+    def reward(
+        self,
+        canvas_before: torch.Tensor,
+        canvas_after: torch.Tensor,
+        target: torch.Tensor,
+    ) -> torch.Tensor:
+        """Differential discriminator reward: improvement in Wasserstein score.
 
         Args:
-            canvas: (B, 3, H, W) float [0, 1]
-            target: (B, 3, H, W) float [0, 1]
+            canvas_before: (B, 3, H, W) float [0, 1] — canvas before the action
+            canvas_after:  (B, 3, H, W) float [0, 1] — canvas after the action
+            target:        (B, 3, H, W) float [0, 1] — target image
 
         Returns:
-            (B, 1) Wasserstein score (higher = more realistic)
+            (B, 1) score_after - score_before  (positive = canvas improved)
         """
-        return self.target_netD(torch.cat([target, canvas], dim=1))
+        score_after  = self.target_netD(torch.cat([target, canvas_after],  dim=1))
+        score_before = self.target_netD(torch.cat([target, canvas_before], dim=1))
+        return score_after - score_before
 
     def save(self, path: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)

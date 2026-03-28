@@ -182,17 +182,16 @@ class DDPG:
             metrics.update({"d_fake": d_fake, "d_real": d_real, "grad_penalty": gp})
 
             with torch.no_grad():
-                # Immediate GAN reward: improvement in discriminator score
-                gan_r_cur  = self.gan_reward.reward(canvas_next, target)
-                gan_r_next = self.gan_reward.reward(next_canvas_nx, next_target)
+                # Differential GAN reward: D(canvas_after) - D(canvas_before)
+                gan_r_cur  = self.gan_reward.reward(canvas,      canvas_next,    target)
+                gan_r_next = self.gan_reward.reward(next_canvas, next_canvas_nx, next_target)
 
-            # Critic target uses GAN reward as the primary signal
-            # (matching the original paper; stored L2 rewards used for logging only)
+            # Critic learns Q + gan_reward, matching the reference paper formulation
             with torch.no_grad():
                 next_q   = self.critic_target(self._critic_input(next_obs, next_canvas_nx))
                 target_q = gan_r_cur + self.config.discount * (1.0 - dones) * (next_q + gan_r_next)
 
-            cur_q = self.critic(self._critic_input(obs, canvas_next))
+            cur_q = self.critic(self._critic_input(obs, canvas_next)) + gan_r_cur
             metrics["gan_reward"] = gan_r_cur.mean().item()
         else:
             with torch.no_grad():
@@ -216,7 +215,7 @@ class DDPG:
         # Actor maximizes Q + immediate GAN reward (if available)
         q_actor = self.critic(self._critic_input(obs, new_canvas_nx))
         if self.gan_reward is not None:
-            q_actor = q_actor + self.gan_reward.reward(new_canvas_nx, target)
+            q_actor = q_actor + self.gan_reward.reward(canvas.detach(), new_canvas_nx, target)
         policy_loss = -q_actor.mean()
 
         self.actor_optim.zero_grad()

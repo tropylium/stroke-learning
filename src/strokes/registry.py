@@ -6,7 +6,9 @@ from omegaconf import DictConfig
 
 from .circle import Circle
 from .line import Line
+from .pen_qbc import PenQBC
 from .pixel import Pixel
+from .qbc import QBC
 from .rectangle import Rectangle
 from .simple_gradient import SimpleGradient
 from .solid_line import SolidLine
@@ -16,6 +18,8 @@ from .triangle import Triangle
 # Registry mapping stroke names to their stroke classes
 REGISTRY: dict[str, Type[Stroke]] = {
     "circle": Circle,
+    "qbc": QBC,
+    "pen_qbc": PenQBC,
     "rectangle": Rectangle,
     "line": Line,
     "triangle": Triangle,

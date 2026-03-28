@@ -180,8 +180,10 @@ def main(config: DictConfig) -> None:
         # Logging
         if episode % config.wandb.log_interval == 0:
             mean_reward = episode_reward.mean().item()
+            mse = env.last_dist.mean().item()
             log_dict = {
                 "episode_reward": mean_reward,
+                "mse": mse,
                 "episode": episode,
                 **update_metrics,
             }

@@ -17,8 +17,8 @@ dataset:
 
 env:
   batch_size: 128
-  max_steps: 10
-  strokes_per_step: 1   # action_dim = strokes_per_step * stroke_param_dim
+  max_steps: 5
+  strokes_per_step: 3   # action_dim = strokes_per_step * stroke_param_dim
 
 training:
   num_episodes: 2500
