@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 
 import torch
 
-
 # ---------------------------------------------------------------------------
 # Abstract bases
 # ---------------------------------------------------------------------------
@@ -124,8 +123,10 @@ class Length(StrokeParameter):
 
 
 class LengthGen(StrokeParameterGen):
-    def __init__(self, bias: str | None = None):
+
+    def __init__(self, bias: str | None = None, bias_weight: float = 3.0):
         self.bias = bias
+        self.bias_weight = bias_weight
 
     def sample(self, rng: torch.Generator | None = None) -> Length:
         if self.bias == "small":
@@ -133,8 +134,8 @@ class LengthGen(StrokeParameterGen):
                 0.01
                 + 0.99
                 * (
-                    torch.exp(5 * torch.rand(1, generator=rng))
-                    / torch.exp(torch.tensor(5.0))
+                    torch.exp(self.bias_weight * torch.rand(1, generator=rng))
+                    / torch.exp(torch.tensor(self.bias_weight))
                 ).item()
             )
         else:
@@ -164,9 +165,23 @@ class Special(StrokeParameter):
 
 
 class SpecialGen(StrokeParameterGen):
-    def sample(self, rng: torch.Generator | None = None) -> Special:
-        return Special(value=torch.rand(1, generator=rng).item())
 
+    def __init__(self, bias: str | None = None):
+        self.bias = bias
+
+    def sample(self, rng: torch.Generator | None = None) -> Special:
+        if self.bias == "small":
+            value = (
+                0.01
+                + 0.99
+                * (
+                    torch.exp(5 * torch.rand(1, generator=rng))
+                    / torch.exp(torch.tensor(5.0))
+                ).item()
+            )
+        else:
+            value = torch.rand(1, generator=rng).item()
+        return Special(value=value)
 
 # ---------------------------------------------------------------------------
 # Type label → value class lookup (used by from_tensor_row dispatch)

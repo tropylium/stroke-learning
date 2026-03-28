@@ -146,10 +146,6 @@ _STROKE_REGISTRY: dict[str, Type[Stroke]] = {}
 def register(name: str):
     """Class decorator that registers a Stroke subclass by name."""
     def decorator(cls: Type[Stroke]) -> Type[Stroke]:
-        if name in _STROKE_REGISTRY:
-            raise ValueError(
-                f"Stroke '{name}' is already registered by {_STROKE_REGISTRY[name].__name__}"
-            )
         _STROKE_REGISTRY[name] = cls
         return cls
     return decorator
