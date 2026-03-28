@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 
 import torch
@@ -143,12 +144,56 @@ class LengthGen(StrokeParameterGen):
         return Length(value=value)
 
 
+class Angle(StrokeParameter):
+    """
+    Represents rotation angle as proportion of a full rotation (1 unit = 2pi radians = 360 degrees)
+    """
+
+    TYPE_LABEL = 3
+
+    def __init__(self, value: float):
+        self.value = value
+
+    def degrees(self) -> float:
+        return self.value * 360.0
+
+    def cartesian(self, center: Position, radius: Length) -> tuple[float, float]:
+        x = center.x + radius.value * math.cos(self.value * 2 * math.pi)
+        y = center.y + radius.value * math.sin(self.value * 2 * math.pi)
+        return x, y
+
+    def __add__(self, other: "Angle") -> "Angle":
+        return Angle(value=(self.value + other.value) % 1.0)
+
+    def __sub__(self, other: "Angle") -> "Angle":
+        return Angle(value=(self.value - other.value) % 1.0)
+
+    def to_tensor(self) -> torch.Tensor:
+        return torch.tensor([self.TYPE_LABEL, self.value, 0.0, 0.0])
+
+    @classmethod
+    def from_tensor_row(cls, row: torch.Tensor) -> "Angle":
+        return cls(value=row[1].item())
+
+    def __str__(self) -> str:
+        return f"Angle(value={self.value:.2f})"
+
+
+class AngleGen(StrokeParameterGen):
+
+    def __init__(self):
+        pass
+
+    def sample(self, rng: torch.Generator | None = None) -> Angle:
+        return Angle(value=torch.rand(1, generator=rng).item())
+
+
 # ---------------------------------------------------------------------------
 # Special
 # ---------------------------------------------------------------------------
 
 class Special(StrokeParameter):
-    TYPE_LABEL = 3
+    TYPE_LABEL = 4
 
     def __init__(self, value: float):
         self.value = value
@@ -191,6 +236,7 @@ PARAM_TYPE_BY_LABEL: dict[int, type[StrokeParameter]] = {
     Position.TYPE_LABEL: Position,
     Color.TYPE_LABEL: Color,
     Length.TYPE_LABEL: Length,
+    Angle.TYPE_LABEL: Angle,
     Special.TYPE_LABEL: Special,
 }
 
@@ -198,5 +244,6 @@ _DEFAULT_GENS: dict[type[StrokeParameter], StrokeParameterGen] = {
     Position: PositionGen(),
     Color: ColorGen(),
     Length: LengthGen(),
+    Angle: AngleGen(),
     Special: SpecialGen(),
 }

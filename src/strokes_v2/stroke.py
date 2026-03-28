@@ -5,9 +5,21 @@ import drawsvg
 import torch
 
 # re-export stroke parameters for convenience
-from .stroke_params import (_DEFAULT_GENS, Color, ColorGen, Length, LengthGen,
-                            Position, PositionGen, Special, SpecialGen,
-                            StrokeParameter, StrokeParameterGen)
+from .stroke_params import (
+    _DEFAULT_GENS,
+    Angle,
+    AngleGen,
+    Color,
+    ColorGen,
+    Length,
+    LengthGen,
+    Position,
+    PositionGen,
+    Special,
+    SpecialGen,
+    StrokeParameter,
+    StrokeParameterGen,
+)
 
 
 class Stroke(ABC):
@@ -170,4 +182,6 @@ __all__ = [
     "PositionGen",
     "Special",
     "SpecialGen",
+    "Angle",
+    "AngleGen",
 ]
