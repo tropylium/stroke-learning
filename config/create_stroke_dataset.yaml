@@ -1,0 +1,29 @@
+defaults:
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+  - _self_
+
+# Stroke type to generate (registry name, e.g. "circle", "rectangle", "line")
+stroke_name: circle
+
+# Dataset directory (relative to workspace root or absolute path)
+save_dir: "strokes/${stroke_name}"
+
+# Number of samples
+length: 10000
+
+# Random seed for reproducibility
+seed: 42
+
+# Image dimensions (square, pixels)
+image_size: 256
+
+# Overwrite existing dataset if it already exists
+overwrite: false
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false

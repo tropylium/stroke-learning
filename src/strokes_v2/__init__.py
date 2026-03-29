@@ -6,6 +6,7 @@ from .image_embedder import (
     register_image_embedder,
 )
 from .stroke import Stroke, get_stroke_class, register
+from .stroke_dataset import StrokeDataset, StrokeDatasetConfig
 from .stroke_embedder import (
     StrokeEmbedder,
     build_stroke_embedder,
@@ -27,6 +28,8 @@ from .utils import drawsvg_to_pil, pil_to_tensor, stroke_to_pil, tensor_to_pil
 
 __all__ = [
     "Stroke",
+    "StrokeDataset",
+    "StrokeDatasetConfig",
     "StrokeParameter",
     "StrokeParameterGen",
     "Position",
