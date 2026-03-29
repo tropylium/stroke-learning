@@ -1,3 +1,10 @@
+from . import image_embedders, stroke_embedders
+from .image_embedder import (
+    ImageEmbedder,
+    build_image_embedder,
+    get_image_embedder_class,
+    register_image_embedder,
+)
 from .stroke import Stroke, get_stroke_class, register
 from .stroke_embedder import (
     StrokeEmbedder,
@@ -5,6 +12,7 @@ from .stroke_embedder import (
     get_stroke_embedder_class,
     register_stroke_embedder,
 )
+from .image_embedders import TokenCNN, TokenCNNConfig
 from .stroke_embedders import (
     AttentionEmbedder,
     AttentionEmbedderConfig,
@@ -40,6 +48,12 @@ __all__ = [
     "get_stroke_class",
     "get_stroke_embedder_class",
     "build_stroke_embedder",
+    "ImageEmbedder",
+    "register_image_embedder",
+    "get_image_embedder_class",
+    "build_image_embedder",
+    "TokenCNN",
+    "TokenCNNConfig",
     "drawsvg_to_pil",
     "stroke_to_pil",
     "pil_to_tensor",
