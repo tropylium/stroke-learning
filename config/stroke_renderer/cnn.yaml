@@ -1,0 +1,9 @@
+type: cnn
+embedding_dim: 64
+image_size: 128
+image_channels: 4
+cond_dim: null       # set to cond vector size to enable AdaLN conditioning
+num_linear_layers: 4
+transition_hidden_dim: 4096
+num_conv_blocks: 3
+num_groups: 4
