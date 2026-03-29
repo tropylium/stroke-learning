@@ -37,11 +37,35 @@ class StrokeParameterGen(ABC):
 
 
 # ---------------------------------------------------------------------------
+# Null
+# ---------------------------------------------------------------------------
+
+
+class Null(StrokeParameter):
+    TYPE_LABEL = 0
+
+    def to_tensor(self) -> torch.Tensor:
+        return torch.tensor([self.TYPE_LABEL, 0.0, 0.0, 0.0])
+
+    @classmethod
+    def from_tensor_row(cls, row: torch.Tensor) -> "Null":
+        return cls()
+
+    def __str__(self) -> str:
+        return "Null()"
+
+
+class NullGen(StrokeParameterGen):
+    def sample(self, rng: torch.Generator | None = None) -> Null:
+        return Null()
+
+
+# ---------------------------------------------------------------------------
 # Position
 # ---------------------------------------------------------------------------
 
 class Position(StrokeParameter):
-    TYPE_LABEL = 0
+    TYPE_LABEL = 1
 
     def __init__(self, x: float, y: float):
         self.x = x
@@ -72,7 +96,7 @@ class PositionGen(StrokeParameterGen):
 # ---------------------------------------------------------------------------
 
 class Color(StrokeParameter):
-    TYPE_LABEL = 1
+    TYPE_LABEL = 2
 
     def __init__(self, r: float, g: float, b: float):
         self.r = r
@@ -104,7 +128,7 @@ class ColorGen(StrokeParameterGen):
 # ---------------------------------------------------------------------------
 
 class Length(StrokeParameter):
-    TYPE_LABEL = 2
+    TYPE_LABEL = 3
 
     def __init__(self, value: float):
         self.value = value
@@ -149,7 +173,7 @@ class Angle(StrokeParameter):
     Represents rotation angle as proportion of a full rotation (1 unit = 2pi radians = 360 degrees)
     """
 
-    TYPE_LABEL = 3
+    TYPE_LABEL = 4
 
     def __init__(self, value: float):
         self.value = value
@@ -193,7 +217,7 @@ class AngleGen(StrokeParameterGen):
 # ---------------------------------------------------------------------------
 
 class Special(StrokeParameter):
-    TYPE_LABEL = 4
+    TYPE_LABEL = 5
 
     def __init__(self, value: float):
         self.value = value
@@ -233,6 +257,7 @@ class SpecialGen(StrokeParameterGen):
 # ---------------------------------------------------------------------------
 
 PARAM_TYPE_BY_LABEL: dict[int, type[StrokeParameter]] = {
+    Null.TYPE_LABEL: Null,
     Position.TYPE_LABEL: Position,
     Color.TYPE_LABEL: Color,
     Length.TYPE_LABEL: Length,
@@ -241,6 +266,7 @@ PARAM_TYPE_BY_LABEL: dict[int, type[StrokeParameter]] = {
 }
 
 _DEFAULT_GENS: dict[type[StrokeParameter], StrokeParameterGen] = {
+    Null: NullGen(),
     Position: PositionGen(),
     Color: ColorGen(),
     Length: LengthGen(),
