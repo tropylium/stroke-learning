@@ -16,7 +16,7 @@ length: 10000
 seed: 42
 
 # Image dimensions (square, pixels)
-image_size: 256
+image_size: 128
 
 # Overwrite existing dataset if it already exists
 overwrite: false

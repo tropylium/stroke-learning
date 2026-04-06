@@ -111,7 +111,7 @@ class Color(StrokeParameter):
         return cls(r=row[1].item(), g=row[2].item(), b=row[3].item())
 
     def to_rgb_hex(self) -> str:
-        return f"#{int(self.r * 255):02x}{int(self.g * 255):02x}{int(self.b * 255):02x}"
+        return f"rgb({int(256*self.r)}, {int(256*self.g)}, {int(256*self.b)})"
 
     def __str__(self) -> str:
         return f"Color(r={self.r:.2f}, g={self.g:.2f}, b={self.b:.2f})"
