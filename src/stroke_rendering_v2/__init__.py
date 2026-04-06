@@ -1,4 +1,4 @@
-from . import models
+from . import models  # ensures @register_stroke_renderer decorators run
 from .model import (
     StrokeRenderer,
     StrokeRendererConfig,
@@ -6,7 +6,7 @@ from .model import (
     get_stroke_renderer_class,
     register_stroke_renderer,
 )
-from .models import AdaLNCNN, AdaLNCNNConfig
+from .models import AdaLNCNN, AdaLNCNNConfig, NaiveCNN, NaiveCNNConfig
 
 __all__ = [
     "StrokeRenderer",
@@ -16,4 +16,6 @@ __all__ = [
     "build_stroke_renderer",
     "AdaLNCNN",
     "AdaLNCNNConfig",
+    "NaiveCNN",
+    "NaiveCNNConfig",
 ]

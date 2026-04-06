@@ -1,0 +1,56 @@
+defaults:
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+  - _self_
+
+# Optional run name (appended to the run directory timestamp)
+name: ""
+
+# Stroke shorthand: maps to "data/{stroke_name}" on disk.
+stroke_name: circle
+
+# Full stroke dataset config (auto-populated in saved run configs).
+# If non-null, takes precedence over stroke_name.
+stroke_dataset: null
+
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 1.0e-2
+  train_size: 9000
+  test_size: 1000
+
+# Stroke embedder architecture.
+# num_stroke_params is injected at runtime from the dataset — do not set here.
+stroke_embedder:
+  type: naive
+  embedding_dim: 64
+
+# Stroke renderer architecture.
+# image_size and image_channels are injected at runtime from the dataset — do not set here.
+# embedding_dim must match stroke_embedder.embedding_dim.
+stroke_renderer:
+  type: naive_cnn
+  embedding_dim: 64
+  num_linear_layers: 4
+  transition_hidden_dim: 4096
+  num_conv_blocks: 3
+
+wandb:
+  disabled: false
+  project: "stroke-learning|stroke-rendering-v2"
+  entity: null
+  name: null
+  tags: []
+  log_interval: 1
+  test_interval: 20
+  vis_batch_size: 8   # number of (target, pred) pairs shown in the image grid
+
+device: cuda
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
