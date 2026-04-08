@@ -1,0 +1,6 @@
+type: naive_cnn
+embedding_dim: 64
+num_linear_layers: 1
+transition_hidden_dim: 4096
+num_conv_blocks: 4
+# image_size and image_channels are injected at runtime from the dataset — do not set here

@@ -1,0 +1,3 @@
+type: naive
+embedding_dim: 64
+# num_stroke_params is injected at runtime from the dataset — do not set here

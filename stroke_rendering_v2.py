@@ -8,9 +8,10 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, Subset
 
 import wandb
-from src.stroke_rendering_v2.setup import (evaluate, load_checkpoint,
-                                           save_checkpoint, setup_dataset,
-                                           setup_models, train_epoch)
+from src.stroke_rendering_v2.setup import (evaluate, get_loss_fn,
+                                           load_checkpoint, save_checkpoint,
+                                           setup_dataset, setup_models,
+                                           train_epoch)
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
 
@@ -109,10 +110,28 @@ def main(config: DictConfig) -> None:
             step=0,
         )
 
+    loss_fn = get_loss_fn(config.training.loss)
+    logger.info(f"Loss function: {config.training.loss}")
+
     # Training loop
     logger.info(f"Training for {config.training.epochs} epochs...")
-    for epoch in range(config.training.epochs):
-        train_loss = train_epoch(embedder, renderer, train_loader, optimizer, device)
+    for epoch in range(config.training.epochs + 1):
+        if epoch % config.wandb.test_interval == 0:
+            test_loss, vis_grid = evaluate(
+                embedder, renderer, test_loader, device,
+                vis_batch_size=config.wandb.vis_batch_size,
+                loss_fn=loss_fn,
+            )
+            log = {"test_loss": test_loss}
+            if vis_grid is not None:
+                log["vis/target_vs_pred"] = vis_grid
+            wandb.log(log, step=epoch)
+            logger.info(
+                f"Epoch {epoch}/{config.training.epochs} | test_loss={test_loss:.6f}"
+            )
+        if epoch >= config.training.epochs:
+            break
+        train_loss = train_epoch(embedder, renderer, train_loader, optimizer, device, loss_fn=loss_fn)
         # scheduler.step()
         # current_lr = scheduler.get_last_lr()[0]
         current_lr = config.training.learning_rate
@@ -120,25 +139,12 @@ def main(config: DictConfig) -> None:
         if epoch % config.wandb.log_interval == 0:
             wandb.log({"train_loss": train_loss, "lr": current_lr}, step=epoch)
             logger.info(
-                f"Epoch {epoch + 1}/{config.training.epochs} | "
+                f"Epoch {epoch}/{config.training.epochs} | "
                 f"train_loss={train_loss:.6f} | lr={current_lr:.2e}"
             )
 
-        if epoch % config.wandb.test_interval == 0:
-            test_loss, vis_grid = evaluate(
-                embedder, renderer, test_loader, device,
-                vis_batch_size=config.wandb.vis_batch_size,
-            )
-            log = {"test_loss": test_loss}
-            if vis_grid is not None:
-                log["vis/target_vs_pred"] = vis_grid
-            wandb.log(log, step=epoch)
-            logger.info(
-                f"Epoch {epoch + 1}/{config.training.epochs} | test_loss={test_loss:.6f}"
-            )
-
     # Final evaluation and save
-    final_test_loss = evaluate(embedder, renderer, test_loader, device)
+    final_test_loss = evaluate(embedder, renderer, test_loader, device, loss_fn=loss_fn)
     wandb.log({"final_test_loss": final_test_loss}, step=config.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")
 

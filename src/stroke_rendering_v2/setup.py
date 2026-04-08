@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+from typing import Callable
 
 import torch
 import torch.nn as nn
@@ -74,12 +75,63 @@ def setup_models(
     return embedder, renderer
 
 
+def mse_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return F.mse_loss(pred, target)
+
+
+def balanced_loss(
+    pred: torch.Tensor, target: torch.Tensor, epsilon: float = 0.01
+) -> torch.Tensor:
+    """
+    Balanced MSE loss that weights foreground and background pixels equally
+    regardless of how many pixels each region occupies.
+
+    Foreground is defined as pixels where target alpha > epsilon.
+    Each region's mean squared error (over all 4 channels) is computed
+    independently, then the two means are averaged to produce a scalar.
+
+    Args:
+        pred:    (B, 4, H, W) predicted image in [0, 1]
+        target:  (B, 4, H, W) target image in [0, 1]
+        epsilon: alpha threshold separating foreground from background
+    """
+    ALPHA_CHANNEL = 3
+
+    # (B, H, W) spatial mask based on target alpha
+    fg_mask = target[:, ALPHA_CHANNEL, :, :] > epsilon  # (B, H, W)
+    bg_mask = ~fg_mask
+
+    # Expand to all channels: (B, 4, H, W)
+    fg_mask_4c = fg_mask.unsqueeze(1).expand_as(pred)
+    bg_mask_4c = bg_mask.unsqueeze(1).expand_as(pred)
+
+    sq_err = (pred - target) ** 2  # (B, 4, H, W)
+
+    fg_count = fg_mask_4c.sum().clamp(min=1)
+    bg_count = bg_mask_4c.sum().clamp(min=1)
+
+    fg_loss = sq_err[fg_mask_4c].sum() / fg_count
+    bg_loss = sq_err[bg_mask_4c].sum() / bg_count
+
+    return fg_loss + bg_loss
+
+
+def get_loss_fn(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    if name == "mse":
+        return mse_loss
+    elif name == "balanced":
+        return balanced_loss
+    else:
+        raise ValueError(f"Unknown loss function: {name}")
+
+
 def train_epoch(
     embedder: nn.Module,
     renderer: nn.Module,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
 ) -> float:
     embedder.train()
     renderer.train()
@@ -90,7 +142,7 @@ def train_epoch(
         optimizer.zero_grad()
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
-        loss = F.mse_loss(pred, images)
+        loss = loss_fn(pred, images)
         loss.backward()
         optimizer.step()
         total_loss += loss.item()
@@ -104,6 +156,7 @@ def evaluate(
     dataloader: DataLoader,
     device: torch.device,
     vis_batch_size: int | None = None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
 ) -> tuple[float, "wandb.Image | None"]:
     """Evaluate the model and optionally produce a visualisation grid.
 
@@ -125,7 +178,7 @@ def evaluate(
         images = images.to(device)
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
-        total_loss += F.mse_loss(pred, images).item()
+        total_loss += loss_fn(pred, images).item()
         last_targets, last_preds = images, pred
 
     avg_loss = total_loss / len(dataloader)

@@ -10,12 +10,12 @@ from ..model import (StrokeRenderer, StrokeRendererConfig,
 
 
 class NaiveCNNConfig(StrokeRendererConfig):
-    stroke_param_dim: int = 64
+    embedding_dim: int = 64
     image_size: int = 128
     image_channels: int = 4
-    num_linear_layers: int = 4
+    num_linear_layers: int = 1
     transition_hidden_dim: int = 4096
-    num_conv_blocks: int = 3
+    num_conv_blocks: int = 4
 
     @model_validator(mode="after")
     def validate_model(self):
@@ -125,7 +125,7 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
         expansion_dims = [config.transition_hidden_dim]
         for i in range(config.num_linear_layers - 1):
             expansion_dims.append(int(expansion_dims[-1] // 2))
-        dims = [config.stroke_param_dim] + expansion_dims[::-1]
+        dims = [config.embedding_dim] + expansion_dims[::-1]
 
         # Create UpScale layers
         for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
@@ -176,7 +176,4 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
             x = block(x)
 
         # Apply final activation
-        if not self.training:
-            return torch.clamp(x, 0, 1)
-
-        return x
+        return torch.sigmoid(x)
