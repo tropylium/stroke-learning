@@ -9,8 +9,6 @@ from pydantic import BaseModel
 
 class StrokeEmbedderConfig(BaseModel):
     type: str
-    num_stroke_params: int
-    embedding_dim: int
 
 
 CFG = TypeVar("CFG", bound=StrokeEmbedderConfig)
@@ -20,6 +18,14 @@ class StrokeEmbedder(nn.Module, ABC, Generic[CFG]):
     def __init__(self, config: CFG):
         super().__init__()
         self.config = config
+
+    @abstractmethod
+    def embedding_dim(self) -> int:
+        """
+        Returns:
+            (int) — the dimension of the embedding space
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:

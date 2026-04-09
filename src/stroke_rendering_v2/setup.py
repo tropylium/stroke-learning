@@ -56,14 +56,10 @@ def setup_models(
     embedder = build_stroke_embedder(OmegaConf.create(embedder_dict))
 
     renderer_dict = OmegaConf.to_container(config.stroke_renderer, resolve=True)
+    renderer_dict["embedding_dim"] = embedder.embedding_dim()
     renderer_dict["image_size"] = image_size
     renderer_dict["image_channels"] = IMAGE_CHANNELS
     renderer = build_stroke_renderer(OmegaConf.create(renderer_dict))
-
-    assert embedder.config.embedding_dim == renderer.config.embedding_dim, (
-        f"embedding_dim mismatch: stroke_embedder={embedder.config.embedding_dim}, "
-        f"stroke_renderer={renderer.config.embedding_dim}"
-    )
 
     embedder_params = sum(p.numel() for p in embedder.parameters())
     renderer_params = sum(p.numel() for p in renderer.parameters())

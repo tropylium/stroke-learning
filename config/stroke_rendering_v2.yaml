@@ -16,7 +16,7 @@ stroke_name: circle
 stroke_dataset: null
 
 training:
-  epochs: 100
+  epochs: 200
   batch_size: 64
   learning_rate: 1.0e-2
   train_size: 9000

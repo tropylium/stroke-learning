@@ -1,6 +1,6 @@
 type: attn
 num_stroke_params: 8
-embedding_dim: 64
+final_dim: 64
 num_heads: 2
 num_layers: 1
 hidden_dim: 128

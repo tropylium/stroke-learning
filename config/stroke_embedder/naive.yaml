@@ -1,3 +1,17 @@
 type: naive
-embedding_dim: 64
-# num_stroke_params is injected at runtime from the dataset — do not set here
+
+# Number of reserved slots per parameter type.
+# Strokes with more params of a type than its slot count will raise an error.
+# Unused slots are filled with padding_value.
+# flat_dim = 2*num_position_params + 3*num_color_params
+#           + num_length_params + num_angle_params + num_special_params
+num_position_params: 2
+num_color_params: 1
+num_length_params: 3
+num_angle_params: 2
+num_special_params: 2
+
+padding_value: -1.0
+
+# Optional: project the flat vector to a fixed size (null = no projection).
+proj_dim: null

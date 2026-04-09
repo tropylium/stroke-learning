@@ -1,9 +1,9 @@
 type: cnn
-embedding_dim: 64
-image_size: 128
-image_channels: 4
 cond_dim: null       # set to cond vector size to enable AdaLN conditioning
 num_linear_layers: 4
 transition_hidden_dim: 4096
 num_conv_blocks: 3
 num_groups: 4
+
+# image_size and image_channels are injected at runtime from the dataset — do not set here
+# embedding_dim is injected at runtime from the stroke embedder — do not set here

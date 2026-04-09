@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Literal, override
 
 import torch
 import torch.nn as nn
@@ -14,7 +14,7 @@ from ..stroke_params import PARAM_TYPE_BY_LABEL, Null
 class AttentionEmbedderConfig(StrokeEmbedderConfig):
     type: Literal["attn"] = "attn"
     num_stroke_params: int
-    embedding_dim: int
+    final_dim: int
     num_heads: int
     num_layers: int
     hidden_dim: int
@@ -25,21 +25,29 @@ class AttentionEmbedderConfig(StrokeEmbedderConfig):
 class AttentionEmbedder(StrokeEmbedder[AttentionEmbedderConfig]):
     def __init__(self, config: AttentionEmbedderConfig):
         super().__init__(config)
-        self.param_type_embeddings = nn.Embedding(len(PARAM_TYPE_BY_LABEL), config.embedding_dim)
-        self.positional_embeddings = nn.Embedding(config.num_stroke_params, config.embedding_dim)
-        self.raw_param_projection = nn.Linear(3, config.embedding_dim)
+        self.param_type_embeddings = nn.Embedding(
+            len(PARAM_TYPE_BY_LABEL), config.final_dim
+        )
+        self.positional_embeddings = nn.Embedding(
+            config.num_stroke_params, config.final_dim
+        )
+        self.raw_param_projection = nn.Linear(3, config.final_dim)
 
         # CLS token: prepended to the param sequence, its output is the stroke embedding
-        self.cls_token = nn.Parameter(torch.randn(1, 1, config.embedding_dim))
+        self.cls_token = nn.Parameter(torch.randn(1, 1, config.final_dim))
 
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=config.embedding_dim,
+            d_model=config.final_dim,
             nhead=config.num_heads,
             dim_feedforward=config.hidden_dim,
             dropout=config.dropout,
             batch_first=True,
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=config.num_layers)
+
+    @override
+    def embedding_dim(self) -> int:
+        return self.config.final_dim
 
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:
         # stroke_params: (B, num_stroke_params, 4)
