@@ -1,4 +1,5 @@
 import io
+from typing import Any
 
 import drawsvg
 import torch
@@ -103,3 +104,41 @@ def tensor_to_pil(tensor: torch.Tensor) -> Image.Image:
         raise ValueError(f"Unexpected number of channels: {img_array.shape[2]}")
 
     return Image.fromarray(img_array, mode=mode)
+
+
+def vae_encode_rgba(
+    vae: Any,
+    rgba: torch.Tensor,
+    deterministic: bool = True,
+) -> torch.Tensor:
+    """Composite RGBA onto a white background and encode to a scaled VAE latent.
+
+    Args:
+        vae:           AutoencoderKL (or compatible) in eval mode.
+        rgba:          (B, 4, H, W) float tensor in [0, 1].
+        deterministic: Use the distribution mode (True) for reproducible latents,
+                       or sample (False) for stochastic encoding.
+
+    Returns:
+        (B, 4, H//8, W//8) scaled latent tensor.
+    """
+    alpha = rgba[:, 3:4]
+    rgb = rgba[:, :3] * alpha + (1.0 - alpha)  # composite onto white background
+    vae_input = rgb * 2.0 - 1.0                # normalize to [-1, 1]
+    dist = vae.encode(vae_input).latent_dist
+    latent = dist.mode() if deterministic else dist.sample()
+    return latent * vae.config.scaling_factor
+
+
+def vae_decode(vae: Any, latent: torch.Tensor) -> torch.Tensor:
+    """Decode a scaled VAE latent to an RGB image tensor.
+
+    Args:
+        vae:    AutoencoderKL (or compatible) in eval mode.
+        latent: (B, 4, H//8, W//8) scaled latent tensor.
+
+    Returns:
+        (B, 3, H, W) float tensor in [0, 1].
+    """
+    decoded = vae.decode(latent / vae.config.scaling_factor).sample
+    return ((decoded + 1.0) / 2.0).clamp(0.0, 1.0)

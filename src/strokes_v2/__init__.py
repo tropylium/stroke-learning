@@ -24,7 +24,7 @@ from .stroke_params import (Color, ColorGen, Length, LengthGen, Position,
                             PositionGen, Special, SpecialGen, StrokeParameter,
                             StrokeParameterGen)
 from .strokes import Circle
-from .utils import drawsvg_to_pil, pil_to_tensor, stroke_to_pil, tensor_to_pil
+from .utils import drawsvg_to_pil, pil_to_tensor, stroke_to_pil, tensor_to_pil, vae_decode, vae_encode_rgba
 
 __all__ = [
     "Stroke",
@@ -61,4 +61,6 @@ __all__ = [
     "stroke_to_pil",
     "pil_to_tensor",
     "tensor_to_pil",
+    "vae_encode_rgba",
+    "vae_decode",
 ]

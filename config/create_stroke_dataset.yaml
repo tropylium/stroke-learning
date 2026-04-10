@@ -16,7 +16,17 @@ length: 10000
 seed: 42
 
 # Image dimensions (square, pixels)
-image_size: 128
+image_size: 256
+
+# HuggingFace model ID for the VAE used to pre-encode images to latents.
+# The encoded latents are saved alongside the dataset and loaded automatically
+# by StrokeDataset when present.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
+
+# Maximum acceptable MSE between the original composited RGB images and the
+# VAE round-trip reconstructions. Encoding fails immediately if any batch
+# exceeds this value.
+reconstruct_error_threshold: 1.0e-4
 
 # Overwrite existing dataset if it already exists
 overwrite: false

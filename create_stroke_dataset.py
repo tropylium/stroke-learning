@@ -2,7 +2,10 @@ import logging
 from pathlib import Path
 
 import hydra
+import torch
 from omegaconf import DictConfig
+
+HF_CACHE_DIR = Path.home() / ".cache" / "huggingface" / "hub"
 
 from src.strokes_v2 import StrokeDataset, StrokeDatasetConfig
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401 — triggers @register decorators
@@ -34,7 +37,21 @@ def main(cfg: DictConfig) -> None:
     logger.addHandler(handler)
 
     logger.info(f"Generating '{config.stroke_name}' dataset ({config.length} samples)...")
-    StrokeDataset.generate_and_save(config, logger)
+
+    from diffusers.models import AutoencoderKL
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info(f"Loading VAE '{cfg.vae_model_id}' on {device}...")
+    vae = AutoencoderKL.from_pretrained(cfg.vae_model_id, cache_dir=HF_CACHE_DIR)
+    vae.to(device).eval()
+
+    StrokeDataset.generate_and_save(
+        config,
+        logger,
+        vae=vae,
+        vae_device=device,
+        reconstruct_error_threshold=cfg.reconstruct_error_threshold,
+    )
 
 
 if __name__ == "__main__":
