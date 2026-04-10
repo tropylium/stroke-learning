@@ -3,7 +3,6 @@ from typing import Generic, TypeVar, get_args
 
 import torch
 import torch.nn as nn
-from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
 
@@ -93,8 +92,7 @@ def get_stroke_renderer_class(
     return _RENDERER_REGISTRY[name]
 
 
-def build_stroke_renderer(config: DictConfig) -> StrokeRenderer:
-    """Instantiate a StrokeRenderer from a Hydra DictConfig."""
-    renderer_cls, config_cls = get_stroke_renderer_class(config.type)
-    validated_config = config_cls(**OmegaConf.to_container(config, resolve=True))
-    return renderer_cls(validated_config)
+def build_stroke_renderer(config: dict) -> StrokeRenderer:
+    """Instantiate a StrokeRenderer from a plain config dict."""
+    renderer_cls, config_cls = get_stroke_renderer_class(config["type"])
+    return renderer_cls(config_cls(**config))

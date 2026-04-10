@@ -3,7 +3,6 @@ from typing import Generic, Type, TypeVar, get_args
 
 import torch
 import torch.nn as nn
-from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
 
@@ -88,13 +87,11 @@ def get_stroke_embedder_class(
     return _EMBEDDER_REGISTRY[name]
 
 
-def build_stroke_embedder(config: DictConfig) -> StrokeEmbedder:
-    """Instantiate a StrokeEmbedder from a Hydra DictConfig.
+def build_stroke_embedder(config: dict) -> StrokeEmbedder:
+    """Instantiate a StrokeEmbedder from a plain config dict.
 
-    Dispatches on config.type, validates against the registered config class,
+    Dispatches on config["type"], validates against the registered config class,
     and constructs the embedder.
     """
-    embedder_type = config.type
-    embedder_cls, config_cls = get_stroke_embedder_class(embedder_type)
-    validated_config = config_cls(**OmegaConf.to_container(config, resolve=True))
-    return embedder_cls(validated_config)
+    embedder_cls, config_cls = get_stroke_embedder_class(config["type"])
+    return embedder_cls(config_cls(**config))

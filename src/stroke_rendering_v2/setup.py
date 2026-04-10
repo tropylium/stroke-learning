@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.utils as vutils
-from omegaconf import DictConfig, OmegaConf
+import yaml
 from torch.utils.data import DataLoader
 
 import wandb
@@ -18,48 +18,47 @@ from src.strokes_v2.stroke_embedder import (StrokeEmbedder,
 
 
 def setup_dataset(
-    config: DictConfig,
+    stroke_dataset: dict | None,
+    stroke_name: str,
     logger: logging.Logger,
     device: torch.device = None,
 ) -> StrokeDataset:
     """Load StrokeDataset from disk.
 
     Resolves the dataset directory in priority order:
-      1. config.stroke_dataset.save_dir — used when non-empty (e.g. saved run config).
-      2. config.stroke_name — shorthand that maps to "data/{stroke_name}".
+      1. stroke_dataset["save_dir"] — used when non-None (e.g. saved run config).
+      2. stroke_name — shorthand that maps to "strokes/{stroke_name}".
     """
-    if config.stroke_dataset:
-        save_dir = Path(config.stroke_dataset.save_dir)
+    if stroke_dataset:
+        save_dir = Path(stroke_dataset["save_dir"])
     else:
-        save_dir = Path(f"strokes/{config.stroke_name}")
+        save_dir = Path(f"strokes/{stroke_name}")
     return StrokeDataset.load_from_dir(save_dir, logger=logger, device=device)
 
 
 def setup_models(
-    config: DictConfig,
+    stroke_embedder: dict,
+    stroke_renderer: dict,
     dataset: StrokeDataset,
     logger: logging.Logger,
 ) -> tuple[StrokeEmbedder, StrokeRenderer]:
-    """Instantiate stroke embedder and renderer from config.
+    """Instantiate stroke embedder and renderer from plain config dicts.
 
     Injects dataset-derived fields that the user should not have to specify:
       - stroke_embedder: num_stroke_params  (from stroke class)
-      - stroke_renderer: image_size, image_channels  (always 128 / 4 for RGBA)
-
-    Asserts that embedding_dim is consistent between the two models.
+      - stroke_renderer: embedding_dim, image_size, image_channels
     """
     num_stroke_params = dataset.num_params
     image_size = dataset.config.image_size
 
-    embedder_dict = OmegaConf.to_container(config.stroke_embedder, resolve=True)
-    embedder_dict["num_stroke_params"] = num_stroke_params
-    embedder = build_stroke_embedder(OmegaConf.create(embedder_dict))
+    embedder = build_stroke_embedder({**stroke_embedder, "num_stroke_params": num_stroke_params})
 
-    renderer_dict = OmegaConf.to_container(config.stroke_renderer, resolve=True)
-    renderer_dict["embedding_dim"] = embedder.embedding_dim()
-    renderer_dict["image_size"] = image_size
-    renderer_dict["image_channels"] = IMAGE_CHANNELS
-    renderer = build_stroke_renderer(OmegaConf.create(renderer_dict))
+    renderer = build_stroke_renderer({
+        **stroke_renderer,
+        "embedding_dim": embedder.embedding_dim(),
+        "image_size": image_size,
+        "image_channels": IMAGE_CHANNELS,
+    })
 
     embedder_params = sum(p.numel() for p in embedder.parameters())
     renderer_params = sum(p.numel() for p in renderer.parameters())
@@ -196,7 +195,7 @@ def save_checkpoint(
     run_dir: Path,
     embedder: StrokeEmbedder,
     renderer: StrokeRenderer,
-    config: DictConfig,
+    config: dict,
     epoch: int,
     test_loss: float,
     name: str = "final",
@@ -207,11 +206,7 @@ def save_checkpoint(
     all injected fields), so load_checkpoint can reconstruct models without
     consulting any external config.
     """
-    run_meta = {
-        "config": OmegaConf.to_container(config, resolve=True),
-        "epoch": epoch,
-        "test_loss": test_loss,
-    }
+    run_meta = {"config": config, "epoch": epoch, "test_loss": test_loss}
     torch.save(
         {"state_dict": embedder.state_dict(), "model_config": embedder.config.model_dump(), **run_meta},
         run_dir / f"{name}_embedder.pt",
@@ -226,18 +221,19 @@ def load_checkpoint(
     run_dir: Path,
     checkpoint_name: str = "final",
     device: torch.device = torch.device("cpu"),
-) -> tuple[DictConfig, StrokeEmbedder, StrokeRenderer, dict]:
+) -> tuple[dict, StrokeEmbedder, StrokeRenderer, dict]:
     """Load config, embedder, and renderer from a saved checkpoint.
 
     Args:
-        run_dir: Path to training run directory (e.g. runs/stroke_rendering_v2/...).
+        run_dir: Path to training run directory.
         checkpoint_name: Checkpoint prefix (default: "final").
         device: Device to load models onto.
 
     Returns:
-        (config, embedder, renderer, metadata_dict)
+        (config_dict, embedder, renderer, embedder_metadata_dict)
     """
-    config = OmegaConf.load(run_dir / "config.yaml")
+    with open(run_dir / "config.yaml") as f:
+        config = yaml.safe_load(f)
 
     embedder_ckpt = torch.load(
         run_dir / f"{checkpoint_name}_embedder.pt", map_location=device, weights_only=False
@@ -246,8 +242,8 @@ def load_checkpoint(
         run_dir / f"{checkpoint_name}_renderer.pt", map_location=device, weights_only=False
     )
 
-    embedder = build_stroke_embedder(OmegaConf.create(embedder_ckpt["model_config"]))
-    renderer = build_stroke_renderer(OmegaConf.create(renderer_ckpt["model_config"]))
+    embedder = build_stroke_embedder(embedder_ckpt["model_config"])
+    renderer = build_stroke_renderer(renderer_ckpt["model_config"])
 
     embedder.load_state_dict(embedder_ckpt["state_dict"])
     renderer.load_state_dict(renderer_ckpt["state_dict"])

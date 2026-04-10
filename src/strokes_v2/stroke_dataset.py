@@ -249,12 +249,12 @@ class StrokeDataset(Dataset):
             image:         (4, H, W) float in [0, 1]
             latent:        (4, H//8, W//8) float — only present when ``has_latents`` is True
         """
-        if self.latent_tensors is not None:
-            return (
-                self.stroke_param_tensors[index],
-                self.image_tensors[index],
-                self.latent_tensors[index],
-            )
+        # if self.latent_tensors is not None:
+        #     return (
+        #         self.stroke_param_tensors[index],
+        #         self.image_tensors[index],
+        #         self.latent_tensors[index],
+        #     )
         return self.stroke_param_tensors[index], self.image_tensors[index]
 
 
