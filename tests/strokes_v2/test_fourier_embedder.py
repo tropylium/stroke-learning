@@ -33,9 +33,14 @@ def make_embedder(**kwargs) -> FourierEmbedder:
     return FourierEmbedder(cfg)
 
 
-def fe(v: float, num_freqs: int = 2) -> torch.Tensor:
-    """Fourier encode a single scalar to a 1D tensor of length 2*num_freqs."""
-    return _fourier_encode(torch.tensor([[v]]), num_freqs).squeeze()
+def fe(v: float, num_freqs: int = 2, base_freq: float = math.pi) -> torch.Tensor:
+    """Fourier encode a single scalar to a 1D tensor of length 2*num_freqs.
+
+    Mirrors the per-type base_freq convention in FourierEmbedder:
+      - non-angle types: base_freq=math.pi (default)
+      - angle type:      base_freq=2*math.pi
+    """
+    return _fourier_encode(torch.tensor([[v]]), num_freqs, base_freq).squeeze()
 
 
 # ---------------------------------------------------------------------------
@@ -160,12 +165,12 @@ def test_single_color_values():
 
 
 def test_single_angle_values():
-    """A single Angle slot is Fourier-encoded correctly."""
+    """A single Angle slot is Fourier-encoded with base 2π (circular)."""
     emb = make_embedder(num_position_params=0, num_color_params=0,
                         num_length_params=0, num_angle_params=1, num_freqs=2)
     theta = 0.375
     out = emb(params(Angle(theta)))  # (1, 2F) = (1, 4)
-    expected = fe(theta).unsqueeze(0)
+    expected = fe(theta, base_freq=2 * math.pi).unsqueeze(0)
     assert torch.allclose(out, expected, atol=1e-6)
 
 
@@ -277,11 +282,11 @@ def test_all_types_together():
     out = emb(params(pos, col, length, angle, special))
 
     expected = torch.cat([
-        fe(pos.x, F), fe(pos.y, F),               # position slot 0
-        fe(col.r, F), fe(col.g, F), fe(col.b, F), # color slot 0
-        fe(length.value, F),                       # length slot 0
-        fe(angle.value, F),                        # angle slot 0
-        fe(special.value, F),                      # special slot 0
+        fe(pos.x, F), fe(pos.y, F),                                 # position slot 0 (base π)
+        fe(col.r, F), fe(col.g, F), fe(col.b, F),                   # color slot 0   (base π)
+        fe(length.value, F),                                         # length slot 0  (base π)
+        fe(angle.value, F, base_freq=2 * math.pi),                   # angle slot 0   (base 2π)
+        fe(special.value, F),                                        # special slot 0 (base π)
     ]).unsqueeze(0)
 
     assert torch.allclose(out, expected, atol=1e-6)

@@ -1,5 +1,5 @@
 import math
-from typing import Literal, override
+from typing import Literal, NamedTuple, override
 
 import torch
 import torch.nn as nn
@@ -8,34 +8,46 @@ from ..stroke_embedder import (StrokeEmbedder, StrokeEmbedderConfig,
                                register_stroke_embedder)
 from ..stroke_params import Angle, Color, Length, Position, Special
 
-# (type_label, config attribute name for num_slots, data_dims per slot)
-_TYPE_SPECS: list[tuple[int, str, int]] = [
-    (Position.TYPE_LABEL, "num_position_params", 2),
-    (Color.TYPE_LABEL,    "num_color_params",    3),
-    (Length.TYPE_LABEL,   "num_length_params",   1),
-    (Angle.TYPE_LABEL,    "num_angle_params",    1),
-    (Special.TYPE_LABEL,  "num_special_params",  1),
-]
+class _TypeSpec(NamedTuple):
+    num_slots_attr: str  # FourierEmbedderConfig attribute name for the slot count
+    data_dims: int       # number of data scalars per parameter of this type
+    base_freq: float     # Fourier base frequency: π for non-periodic, 2π for Angle
 
 
-def _fourier_encode(x: torch.Tensor, num_freqs: int) -> torch.Tensor:
+_TYPE_SPECS: dict[int, _TypeSpec] = {
+    Position.TYPE_LABEL: _TypeSpec("num_position_params", 2, math.pi),
+    Color.TYPE_LABEL:    _TypeSpec("num_color_params",    3, math.pi),
+    Length.TYPE_LABEL:   _TypeSpec("num_length_params",   1, math.pi),
+    Angle.TYPE_LABEL:    _TypeSpec("num_angle_params",    1, 2 * math.pi),
+    Special.TYPE_LABEL:  _TypeSpec("num_special_params",  1, math.pi),
+}
+
+
+def _fourier_encode(x: torch.Tensor, num_freqs: int, base_freq: float) -> torch.Tensor:
     """Multi-scale Fourier encoding of the last dimension of x.
 
     Maps each scalar v to:
-        [sin(2^0 * 2π v), cos(2^0 * 2π v), ..., sin(2^{L-1} * 2π v), cos(2^{L-1} * 2π v)]
+        [sin(b * v), cos(b * v), sin(2b * v), cos(2b * v), ..., sin(2^{L-1} b v), cos(2^{L-1} b v)]
+    where b = base_freq.
 
-    The base frequency (k=0) is 2π, so sin/cos complete exactly one full cycle
-    over [0, 1]. This makes Angle parameters naturally periodic: θ=0 and θ=1
-    map to identical vectors. Higher frequencies (k≥1) capture finer harmonics.
+    Callers choose base_freq based on the semantic type of the parameter:
+      - Non-periodic types (Position, Color, Length, Special): base_freq=π
+        A half-cycle spans [0, 1], so v=0 and v=1 map to different vectors
+        (cos(0)=1 vs cos(π)=-1).
+      - Angle: base_freq=2π
+        A full cycle spans [0, 1], so v=0 and v=1 map to identical vectors,
+        correctly encoding the circular/periodic nature of rotation.
 
     Args:
         x:         (..., d) tensor of values, typically in [0, 1].
         num_freqs: number of frequency bands L.
+        base_freq: base angular frequency; use math.pi for non-periodic params
+                   and 2*math.pi for circular (angle) params.
 
     Returns:
         (..., d * 2 * num_freqs) tensor.
     """
-    freqs = (2.0 ** torch.arange(num_freqs, device=x.device, dtype=x.dtype)) * (2 * math.pi)
+    freqs = (2.0 ** torch.arange(num_freqs, device=x.device, dtype=x.dtype)) * base_freq
     args = x.unsqueeze(-1) * freqs          # (..., d, num_freqs)
     encoded = torch.cat(
         [torch.sin(args), torch.cos(args)], dim=-1
@@ -53,11 +65,13 @@ class FourierEmbedderConfig(StrokeEmbedderConfig):
         flat_dim = (2*2*F)*num_position_params   (x, y → 2F each)
                  + (3*2*F)*num_color_params       (r, g, b → 2F each)
                  + (1*2*F)*num_length_params      (v → 2F)
-                 + (1*2*F)*num_angle_params       (θ → 2F, base freq 2π = full cycle)
+                 + (1*2*F)*num_angle_params       (θ → 2F)
                  + (1*2*F)*num_special_params     (v → 2F)
 
-    where F = num_freqs. The base frequency is 2π, so one full cycle spans [0, 1].
-    Angle(0.0) and Angle(1.0) therefore produce identical Fourier vectors.
+    where F = num_freqs. The base frequency differs by type:
+      - Position, Color, Length, Special: base=π  (half-cycle; v=0 and v=1 differ)
+      - Angle:                            base=2π (full cycle; v=0 and v=1 are identical,
+                                                   correctly encoding circular rotation)
     """
     model_config = {"extra": "ignore"}
 
@@ -88,14 +102,18 @@ class FourierEmbedder(StrokeEmbedder[FourierEmbedderConfig]):
     Type-partitioned Fourier stroke embedder.
 
     Shares the slot-based layout and scatter logic of NaiveEmbedder, but
-    replaces each raw scalar with its multi-scale Fourier encoding.
+    replaces each raw scalar with its multi-scale Fourier encoding. The base
+    frequency used for encoding depends on the parameter type:
 
-    The base frequency (k=0) completes exactly one cycle over [0, 1], so Angle
-    parameters get a naturally periodic embedding: θ=0 and θ=1 map to the same
-    (sin, cos) values without any special-casing.
+      - Position, Color, Length, Special: base=π
+        A half-cycle over [0, 1] means v=0 and v=1 produce distinct vectors
+        (cos(0)=1 vs cos(π)=-1), so all non-periodic values are distinguishable.
+      - Angle: base=2π
+        A full cycle over [0, 1] means θ=0 and θ=1 map to identical vectors,
+        correctly representing the circular/periodic nature of rotation.
 
     Unused slots (fewer stroke params than allocated slots) are filled with zeros.
-    This is unambiguous because fourier_encode(0) = [0, 1, 0, 1, ...] ≠ 0, so a
+    This is unambiguous because _fourier_encode(0) has non-zero cos terms, so a
     zero vector uniquely signals "no parameter here".
     """
 
@@ -133,8 +151,8 @@ class FourierEmbedder(StrokeEmbedder[FourierEmbedderConfig]):
         output = torch.zeros(B, self.config.flat_dim(), device=device, dtype=dtype)
 
         offset = 0
-        for type_label, num_slots_attr, data_dims in _TYPE_SPECS:
-            num_slots = getattr(self.config, num_slots_attr)
+        for type_label, spec in _TYPE_SPECS.items():
+            num_slots = getattr(self.config, spec.num_slots_attr)
 
             mask = type_labels == type_label   # (B, num_params)
             counts = mask.sum(dim=1)           # (B,)
@@ -142,10 +160,10 @@ class FourierEmbedder(StrokeEmbedder[FourierEmbedderConfig]):
             if (counts > num_slots).any():
                 max_count = counts.max().item()
                 raise ValueError(
-                    f"Param type {type_label} ({num_slots_attr}): "
+                    f"Param type {type_label} ({spec.num_slots_attr}): "
                     f"found up to {max_count} param(s) in a batch item but only "
                     f"{num_slots} slot(s) are allocated. "
-                    f"Increase {num_slots_attr} in the config."
+                    f"Increase {spec.num_slots_attr} in the config."
                 )
 
             if num_slots == 0:
@@ -155,10 +173,10 @@ class FourierEmbedder(StrokeEmbedder[FourierEmbedderConfig]):
             slot_idx = mask.long().cumsum(dim=1) - 1          # (B, num_params)
             slot_idx_clamped = slot_idx.clamp(min=0)
 
-            valid_data = data[:, :, :data_dims] * mask.unsqueeze(-1)  # (B, num_params, data_dims)
+            valid_data = data[:, :, :spec.data_dims] * mask.unsqueeze(-1)  # (B, num_params, data_dims)
 
-            slot_idx_exp = slot_idx_clamped.unsqueeze(-1).expand(B, num_params, data_dims)
-            slot_data = torch.zeros(B, num_slots, data_dims, device=device, dtype=dtype)
+            slot_idx_exp = slot_idx_clamped.unsqueeze(-1).expand(B, num_params, spec.data_dims)
+            slot_data = torch.zeros(B, num_slots, spec.data_dims, device=device, dtype=dtype)
             slot_data.scatter_add_(1, slot_idx_exp, valid_data)
 
             # Identify unused slots: (B, num_slots)
@@ -166,12 +184,12 @@ class FourierEmbedder(StrokeEmbedder[FourierEmbedderConfig]):
             unfilled = slot_range >= counts.unsqueeze(1)
 
             # Fourier encode: (B, num_slots, data_dims) → (B, num_slots, data_dims * 2 * F)
-            encoded = _fourier_encode(slot_data, F)
+            encoded = _fourier_encode(slot_data, F, spec.base_freq)
 
             # Zero out unused slots — fourier_encode(0) ≠ 0 (cos terms = 1)
             encoded = encoded.masked_fill(unfilled.unsqueeze(-1), 0.0)
 
-            out_dims = data_dims * 2 * F
+            out_dims = spec.data_dims * 2 * F
             output[:, offset : offset + num_slots * out_dims] = encoded.reshape(
                 B, num_slots * out_dims
             )
