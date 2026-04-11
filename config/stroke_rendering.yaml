@@ -41,6 +41,7 @@ wandb:
   tags: []
   log_interval: 1  # Log training loss every N epochs
   test_interval: 10  # Evaluate on test set every N epochs
+  vis_batch_size: 8  # Number of (target, pred) pairs shown in the image grid
   save_model: false  # Upload model to WandB (set to false to keep local only)
 
 # Device configuration

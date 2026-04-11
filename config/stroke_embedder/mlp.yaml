@@ -1,0 +1,5 @@
+type: mlp
+num_stroke_params: 8
+final_dim: 64
+hidden_dim: 128
+num_layers: 2

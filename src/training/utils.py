@@ -6,6 +6,9 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+import torchvision.utils as vutils
+
+import wandb
 
 
 def get_image_channels(image_type: str) -> int:
@@ -119,22 +122,25 @@ def train_epoch(model, dataloader, optimizer, device, loss_fn=F.mse_loss):
 
 
 @torch.no_grad()
-def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
+def evaluate(model, dataloader, device, loss_fn=F.mse_loss, vis_batch_size=None):
     """
     Evaluate model on a dataset.
-    
+
     Args:
         model: PyTorch model
         dataloader: Evaluation dataloader
         device: Device (cpu or cuda)
         loss_fn: Loss function (default: MSE)
-    
+        vis_batch_size: If set, produce an interleaved (target | predicted) wandb
+            image grid from the last batch. Assumes batch_size >= vis_batch_size.
+
     Returns:
-        Average loss over the dataset
+        avg_loss if vis_batch_size is None, else (avg_loss, wandb.Image | None)
     """
     model.eval()
     total_loss = 0.0
     num_batches = 0
+    last_targets = last_preds = None
 
     for inputs, targets in dataloader:
         inputs = inputs.to(device)
@@ -143,8 +149,20 @@ def evaluate(model, dataloader, device, loss_fn=F.mse_loss):
         loss = loss_fn(outputs, targets)
         total_loss += loss.item()
         num_batches += 1
+        last_targets, last_preds = targets, outputs
 
-    return total_loss / num_batches
+    avg_loss = total_loss / num_batches
+
+    if vis_batch_size is None:
+        return avg_loss
+
+    n = min(vis_batch_size, last_targets.shape[0])
+    targets_vis = last_targets[:n].cpu().clamp(0, 1)
+    preds_vis = last_preds[:n].cpu().clamp(0, 1)
+    interleaved = torch.stack([targets_vis, preds_vis], dim=1).reshape(2 * n, *targets_vis.shape[1:])
+    grid = vutils.make_grid(interleaved, nrow=2, padding=2)
+    grid_np = (grid.permute(1, 2, 0).numpy() * 255).astype("uint8")
+    return avg_loss, wandb.Image(grid_np, caption="left=target  right=pred")
 
 
 def partial_shuffle(

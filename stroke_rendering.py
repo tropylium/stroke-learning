@@ -151,8 +151,14 @@ def main(config: DictConfig) -> None:
 
         # Evaluate on test set
         if epoch % config.wandb.test_interval == 0:
-            test_loss = evaluate(model, test_dataloader, device)
-            wandb.log({"test_loss": test_loss}, step=epoch)
+            test_loss, vis_grid = evaluate(
+                model, test_dataloader, device,
+                vis_batch_size=config.wandb.vis_batch_size,
+            )
+            log = {"test_loss": test_loss}
+            if vis_grid is not None:
+                log["vis/target_vs_pred"] = vis_grid
+            wandb.log(log, step=epoch)
             logger.info(
                 f"Epoch {epoch+1}/{config.training.epochs} - Test Loss: {test_loss:.6f}"
             )

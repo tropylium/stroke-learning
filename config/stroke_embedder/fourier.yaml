@@ -1,0 +1,20 @@
+type: fourier
+
+# Number of reserved slots per parameter type.
+# Strokes with more params of a type than its slot count will raise an error.
+# Unused slots are filled with zeros.
+# flat_dim = (4*F)*num_position_params + (6*F)*num_color_params
+#           + (2*F)*num_length_params + (2*F)*num_angle_params
+#           + (2*F)*num_special_params  where F = num_freqs
+num_position_params: 3
+num_color_params: 2
+num_length_params: 2
+num_angle_params: 1
+num_special_params: 2
+
+# Number of Fourier frequency bands. Each scalar expands to 2*num_freqs dims
+# (sin + cos at each of 2^0, 2^1, ..., 2^{L-1} cycles over [0, 1]).
+num_freqs: 4
+
+# Optional: project the flat vector to a fixed size (null = no projection).
+proj_dim: 256

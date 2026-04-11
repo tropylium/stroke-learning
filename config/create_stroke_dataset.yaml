@@ -1,0 +1,39 @@
+defaults:
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+  - _self_
+
+# Stroke type to generate (registry name, e.g. "circle", "rectangle", "line")
+stroke_name: circle
+
+# Dataset directory (relative to workspace root or absolute path)
+save_dir: "strokes/${stroke_name}"
+
+# Number of samples
+length: 10000
+
+# Random seed for reproducibility
+seed: 42
+
+# Image dimensions (square, pixels)
+image_size: 256
+
+# HuggingFace model ID for the VAE used to pre-encode images to latents.
+# The encoded latents are saved alongside the dataset and loaded automatically
+# by StrokeDataset when present.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
+
+# Maximum acceptable MSE between the original composited RGB images and the
+# VAE round-trip reconstructions. Encoding fails immediately if any batch
+# exceeds this value.
+reconstruct_error_threshold: 1.0e-4
+
+# Overwrite existing dataset if it already exists
+overwrite: false
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false

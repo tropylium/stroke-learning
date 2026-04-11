@@ -12,6 +12,10 @@ wheels/
 # Environment variables
 .env
 
+# Scripts
+scripts/
+scripts
+
 # Output
 output/
 output
@@ -19,7 +23,11 @@ scratch/
 scratch
 wandb/
 wandb
+runs/
+runs
 
 # Data
 data
 data/
+strokes
+strokes/

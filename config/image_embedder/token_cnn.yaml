@@ -1,0 +1,7 @@
+type: token_cnn
+image_size: 128
+image_channels: 4
+num_tokens: 16
+embedding_dim: 64
+cnn_channels: 32
+num_stem_layers: 2
