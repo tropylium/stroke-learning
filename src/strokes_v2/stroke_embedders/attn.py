@@ -49,6 +49,10 @@ class AttentionEmbedder(StrokeEmbedder[AttentionEmbedderConfig]):
     def embedding_dim(self) -> int:
         return self.config.final_dim
 
+    @override
+    def num_tokens(self) -> int:
+        return 1
+
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:
         # stroke_params: (B, num_stroke_params, 4)
         B = stroke_params.shape[0]
@@ -75,4 +79,4 @@ class AttentionEmbedder(StrokeEmbedder[AttentionEmbedderConfig]):
 
         x = self.transformer(x, src_key_padding_mask=key_padding_mask)  # (B, 1 + num_stroke_params, E)
 
-        return x[:, 0, :]  # (B, E) — CLS token output
+        return x[:, :1, :]  # (B, 1, E) — CLS token as single stroke token

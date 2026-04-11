@@ -1,5 +1,5 @@
 defaults:
-  - stroke_embedder: naive
+  - stroke_embedder: fourier
   - stroke_renderer: latent_cnn
   - _self_
   - override hydra/hydra_logging: disabled

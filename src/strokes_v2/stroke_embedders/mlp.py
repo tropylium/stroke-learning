@@ -48,6 +48,10 @@ class MLPEmbedder(StrokeEmbedder[MLPEmbedderConfig]):
     def embedding_dim(self) -> int:
         return self.config.final_dim
 
+    @override
+    def num_tokens(self) -> int:
+        return 1
+
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:
         # stroke_params: (B, num_params, 4)
 
@@ -77,4 +81,4 @@ class MLPEmbedder(StrokeEmbedder[MLPEmbedderConfig]):
         for i, layer in enumerate(self.layers):
             x = F.gelu(layer(x)) if i < len(self.layers) - 1 else layer(x)
 
-        return x
+        return x.unsqueeze(1)

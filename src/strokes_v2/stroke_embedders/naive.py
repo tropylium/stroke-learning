@@ -101,12 +101,16 @@ class NaiveEmbedder(StrokeEmbedder[NaiveEmbedderConfig]):
     def embedding_dim(self) -> int:
         return self.config.proj_dim if self.proj is not None else self.config.flat_dim()
 
+    @override
+    def num_tokens(self) -> int:
+        return 1
+
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:
         """
         Args:
             stroke_params: (B, num_params, 4) — structured stroke parameter tensor
         Returns:
-            (B, embedding_dim) — type-partitioned flat vector, optionally projected
+            (B, 1, embedding_dim) — type-partitioned flat vector, optionally projected
         Raises:
             ValueError: if any sample contains more params of a type than the
                         configured slot count for that type.
@@ -175,4 +179,4 @@ class NaiveEmbedder(StrokeEmbedder[NaiveEmbedderConfig]):
         if self.proj is not None:
             output = self.proj(output)
 
-        return output
+        return output.unsqueeze(1)

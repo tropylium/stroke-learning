@@ -121,9 +121,10 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
         self.head = nn.Conv2d(_LATENT_CHANNELS, _LATENT_CHANNELS, 1)
 
     def forward(self, embedding: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
-        C = self.config.base_channels
-        x = self.linear(embedding)
-        x = x.view(-1, C, _LATENT_SPATIAL_START, _LATENT_SPATIAL_START)
+        # embedding: (B, 1, embedding_dim) — squeeze token dim for linear layers
+        x = embedding.squeeze(1)
+        x = self.linear(x)
+        x = x.view(-1, self.config.base_channels, _LATENT_SPATIAL_START, _LATENT_SPATIAL_START)
 
         x = self.stage_a(x)
         x = self.up_a(x)
