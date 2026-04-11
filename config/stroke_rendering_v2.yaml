@@ -41,6 +41,7 @@ wandb:
   entity: null
   name: null
   tags: []
+  notes: null
   log_interval: 1
   test_interval: 20
   vis_batch_size: 8   # number of (target, pred) pairs shown in the image grid

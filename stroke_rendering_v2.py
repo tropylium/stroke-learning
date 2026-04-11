@@ -15,7 +15,8 @@ from src.stroke_rendering_v2.setup import (evaluate, get_loss_fn,
                                            load_checkpoint, save_checkpoint,
                                            setup_dataset, setup_models,
                                            train_epoch)
-from src.strokes_v2 import load_autoencoder, strokes as _register_strokes  # noqa: F401
+from src.strokes_v2 import load_autoencoder
+from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
 
 class TrainingConfig(BaseModel):
@@ -37,6 +38,7 @@ class WandbConfig(BaseModel):
     project: str
     entity: str | None = None
     name: str | None = None
+    notes: str | None = None
     tags: list[str] = []
     log_interval: int = 1
     test_interval: int = 20
@@ -183,7 +185,8 @@ def main(hydra_cfg: DictConfig) -> None:
         wandb.init(
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
-            name=cfg.wandb.name or cfg.name or None,
+            name=cfg.wandb.name or cfg.name,
+            notes=cfg.wandb.notes,
             tags=cfg.wandb.tags,
             config=cfg.model_dump(),
         )
