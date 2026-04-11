@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,9 @@ from src.strokes_v2.stroke_dataset import (IMAGE_CHANNELS, StrokeDataset,
                                            StrokeDatasetConfig)
 from src.strokes_v2.stroke_embedder import (StrokeEmbedder,
                                             build_stroke_embedder)
+from src.strokes_v2.utils import vae_decode
+
+LATENT_CHANNELS = 4  # VAE latent always has 4 channels
 
 
 def setup_dataset(
@@ -41,23 +44,33 @@ def setup_models(
     stroke_renderer: dict,
     dataset: StrokeDataset,
     logger: logging.Logger,
+    output_space: str = "pixel",
 ) -> tuple[StrokeEmbedder, StrokeRenderer]:
     """Instantiate stroke embedder and renderer from plain config dicts.
 
     Injects dataset-derived fields that the user should not have to specify:
       - stroke_embedder: num_stroke_params  (from stroke class)
       - stroke_renderer: embedding_dim, image_size, image_channels
+
+    When output_space='latent', the renderer output size is scaled to the VAE
+    latent spatial dimensions (image_size // 8) with LATENT_CHANNELS channels.
     """
     num_stroke_params = dataset.num_params
-    image_size = dataset.config.image_size
+
+    if output_space == "latent":
+        renderer_image_size = dataset.config.image_size // 8
+        renderer_image_channels = LATENT_CHANNELS
+    else:
+        renderer_image_size = dataset.config.image_size
+        renderer_image_channels = IMAGE_CHANNELS
 
     embedder = build_stroke_embedder({**stroke_embedder, "num_stroke_params": num_stroke_params})
 
     renderer = build_stroke_renderer({
         **stroke_renderer,
         "embedding_dim": embedder.embedding_dim(),
-        "image_size": image_size,
-        "image_channels": IMAGE_CHANNELS,
+        "image_size": renderer_image_size,
+        "image_channels": renderer_image_channels,
     })
 
     embedder_params = sum(p.numel() for p in embedder.parameters())
@@ -127,17 +140,19 @@ def train_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
+    output_space: str = "pixel",
 ) -> float:
     embedder.train()
     renderer.train()
     total_loss = 0.0
-    for stroke_params, images in dataloader:
-        stroke_params = stroke_params.to(device)
-        images = images.to(device)
+    for batch in dataloader:
+        stroke_params = batch[0].to(device)
+        # In latent mode, batch[2] is the pre-encoded VAE latent; batch[1] (image) is unused.
+        target = batch[2].to(device) if output_space == "latent" else batch[1].to(device)
         optimizer.zero_grad()
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
-        loss = loss_fn(pred, images)
+        loss = loss_fn(pred, target)
         loss.backward()
         optimizer.step()
         total_loss += loss.item()
@@ -152,6 +167,8 @@ def evaluate(
     device: torch.device,
     vis_batch_size: int | None = None,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
+    output_space: str = "pixel",
+    vae: Any = None,
 ) -> tuple[float, "wandb.Image | None"]:
     """Evaluate the model and optionally produce a visualisation grid.
 
@@ -159,6 +176,11 @@ def evaluate(
         vis_batch_size: If set, slice this many items from the last batch to
             build an interleaved (target | predicted) image grid. Assumes
             batch_size >= vis_batch_size.
+        output_space: "pixel" or "latent". In latent mode, batch[2] is used as
+            the training target and both the ground-truth and predicted latents
+            are decoded via vae for the visualisation grid.
+        vae: Frozen AutoencoderKL required when output_space='latent' and a
+            visualisation grid is requested.
 
     Returns:
         (avg_loss, vis_image) where vis_image is a wandb.Image or None.
@@ -168,13 +190,13 @@ def evaluate(
     total_loss = 0.0
     last_targets = last_preds = None
 
-    for stroke_params, images in dataloader:
-        stroke_params = stroke_params.to(device)
-        images = images.to(device)
+    for batch in dataloader:
+        stroke_params = batch[0].to(device)
+        target = batch[2].to(device) if output_space == "latent" else batch[1].to(device)
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
-        total_loss += loss_fn(pred, images).item()
-        last_targets, last_preds = images, pred
+        total_loss += loss_fn(pred, target).item()
+        last_targets, last_preds = target, pred
 
     avg_loss = total_loss / len(dataloader)
 
@@ -182,10 +204,18 @@ def evaluate(
         return avg_loss
 
     n = min(vis_batch_size, last_targets.shape[0])
-    targets = last_targets[:n].cpu().clamp(0, 1)
-    preds = last_preds[:n].cpu().clamp(0, 1)
+
+    if output_space == "latent":
+        # Decode ground-truth and predicted latents to RGB for a fair visual comparison.
+        # vae_decode already clamps output to [0, 1].
+        targets_vis = vae_decode(vae, last_targets[:n]).cpu()  # (n, 3, H, W)
+        preds_vis = vae_decode(vae, last_preds[:n]).cpu()      # (n, 3, H, W)
+    else:
+        targets_vis = last_targets[:n].cpu().clamp(0, 1)  # (n, 4, H, W) RGBA
+        preds_vis = last_preds[:n].cpu().clamp(0, 1)      # (n, 4, H, W) RGBA
+
     # interleave: [target_0, pred_0, target_1, pred_1, ...]
-    interleaved = torch.stack([targets, preds], dim=1).reshape(2 * n, *targets.shape[1:])
+    interleaved = torch.stack([targets_vis, preds_vis], dim=1).reshape(2 * n, *targets_vis.shape[1:])
     grid = vutils.make_grid(interleaved, nrow=2, padding=2)
     grid_np = (grid.permute(1, 2, 0).numpy() * 255).astype("uint8")
     return avg_loss, wandb.Image(grid_np, caption="left=target  right=pred")

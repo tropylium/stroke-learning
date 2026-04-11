@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 import hydra
 import torch
@@ -14,7 +15,7 @@ from src.stroke_rendering_v2.setup import (evaluate, get_loss_fn,
                                            load_checkpoint, save_checkpoint,
                                            setup_dataset, setup_models,
                                            train_epoch)
-from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
+from src.strokes_v2 import load_autoencoder, strokes as _register_strokes  # noqa: F401
 
 
 class TrainingConfig(BaseModel):
@@ -53,6 +54,12 @@ class StrokeRenderingV2Config(BaseModel):
     stroke_renderer: dict
     training: TrainingConfig
     wandb: WandbConfig
+    # "pixel": renderer predicts RGBA images directly (original regime).
+    # "latent": renderer predicts VAE latents; requires a dataset with pre-encoded
+    #           latents (created by create_stroke_dataset.py). The VAE is loaded
+    #           for evaluation visualisation only — not used during training.
+    output_space: Literal["pixel", "latent"] = "pixel"
+    vae_model_id: str = "stabilityai/sd-vae-ft-mse"
 
 
 def _setup_run_dir(name: str) -> Path:
@@ -94,6 +101,19 @@ def main(hydra_cfg: DictConfig) -> None:
     # Load dataset
     full_dataset = setup_dataset(cfg.stroke_dataset, cfg.stroke_name, logger, device=device)
 
+    # Validate output_space requirements
+    if cfg.output_space == "latent":
+        if not full_dataset.has_latents:
+            raise ValueError(
+                "output_space='latent' requires a dataset with pre-encoded latents. "
+                "Re-run create_stroke_dataset.py to generate them."
+            )
+        if cfg.training.loss == "balanced":
+            raise ValueError(
+                "loss='balanced' is not compatible with output_space='latent' — "
+                "latent channels have no alpha semantics. Use loss='mse' instead."
+            )
+
     # Enrich config with full stroke dataset metadata for reproducibility
     cfg = cfg.model_copy(update={"stroke_dataset": full_dataset.config.to_dict()})
 
@@ -108,13 +128,24 @@ def main(hydra_cfg: DictConfig) -> None:
 
     logger.info(
         f"Dataset: {full_dataset.config.length} samples | "
-        f"train={cfg.training.train_size}, test={cfg.training.test_size}"
+        f"train={cfg.training.train_size}, test={cfg.training.test_size} | "
+        f"output_space={cfg.output_space}"
     )
 
     # Build models
-    embedder, renderer = setup_models(cfg.stroke_embedder, cfg.stroke_renderer, full_dataset, logger)
+    embedder, renderer = setup_models(
+        cfg.stroke_embedder, cfg.stroke_renderer, full_dataset, logger,
+        output_space=cfg.output_space,
+    )
     embedder = embedder.to(device)
     renderer = renderer.to(device)
+
+    # Load VAE for latent decoding (visualisation only — not used during training)
+    vae = None
+    if cfg.output_space == "latent":
+        logger.info(f"Loading VAE '{cfg.vae_model_id}' for visualisation decoding...")
+        vae = load_autoencoder(cfg.vae_model_id).to(device)
+        logger.info("VAE loaded.")
 
     # Optimizer + cosine annealing scheduler
     optimizer = torch.optim.Adam(
@@ -161,6 +192,8 @@ def main(hydra_cfg: DictConfig) -> None:
                 embedder, renderer, test_loader, device,
                 vis_batch_size=cfg.wandb.vis_batch_size,
                 loss_fn=loss_fn,
+                output_space=cfg.output_space,
+                vae=vae,
             )
             log = {"test_loss": test_loss}
             if vis_grid is not None:
@@ -171,7 +204,11 @@ def main(hydra_cfg: DictConfig) -> None:
             )
         if epoch >= cfg.training.epochs:
             break
-        train_loss = train_epoch(embedder, renderer, train_loader, optimizer, device, loss_fn=loss_fn)
+        train_loss = train_epoch(
+            embedder, renderer, train_loader, optimizer, device,
+            loss_fn=loss_fn,
+            output_space=cfg.output_space,
+        )
         # scheduler.step()
         # current_lr = scheduler.get_last_lr()[0]
         current_lr = cfg.training.learning_rate
@@ -184,7 +221,11 @@ def main(hydra_cfg: DictConfig) -> None:
             )
 
     # Final evaluation and save
-    final_test_loss = evaluate(embedder, renderer, test_loader, device, loss_fn=loss_fn)
+    final_test_loss = evaluate(
+        embedder, renderer, test_loader, device,
+        loss_fn=loss_fn,
+        output_space=cfg.output_space,
+    )
     wandb.log({"final_test_loss": final_test_loss}, step=cfg.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")
 

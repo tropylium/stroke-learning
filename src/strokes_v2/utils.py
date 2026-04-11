@@ -1,10 +1,13 @@
 import io
+from pathlib import Path
 from typing import Any
 
 import drawsvg
 import torch
 import torchvision.transforms.v2 as T
 from PIL import Image
+
+_HF_CACHE_DIR = Path.home() / ".cache" / "huggingface" / "hub"
 
 
 def drawsvg_to_pil(drawing: drawsvg.Drawing) -> Image.Image:
@@ -104,6 +107,32 @@ def tensor_to_pil(tensor: torch.Tensor) -> Image.Image:
         raise ValueError(f"Unexpected number of channels: {img_array.shape[2]}")
 
     return Image.fromarray(img_array, mode=mode)
+
+
+def load_autoencoder(model_id: str, **kwargs) -> Any:
+    """Load a pretrained AutoencoderKL from the local HuggingFace cache.
+
+    Uses the standard ``~/.cache/huggingface/hub`` cache directory so callers
+    never have to redeclare it. Pass ``local_files_only=False`` on the first
+    run to allow the initial download; subsequent calls default to
+    ``local_files_only=True`` to avoid unnecessary network round-trips.
+
+    The model is returned in eval mode on CPU. Move to device and freeze as
+    needed at the call site.
+
+    Args:
+        model_id: HuggingFace model identifier, e.g. ``"stabilityai/sd-vae-ft-mse"``.
+        **kwargs: Forwarded to ``AutoencoderKL.from_pretrained()``.
+                  Use ``local_files_only=False`` for the first download.
+
+    Returns:
+        ``AutoencoderKL`` in eval mode on CPU.
+    """
+    from diffusers.models import AutoencoderKL  # lazy import — keeps diffusers optional
+
+    kwargs.setdefault("local_files_only", True)
+    vae = AutoencoderKL.from_pretrained(model_id, cache_dir=_HF_CACHE_DIR, **kwargs)
+    return vae.eval()
 
 
 def vae_encode_rgba(

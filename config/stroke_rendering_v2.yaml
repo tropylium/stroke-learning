@@ -15,6 +15,14 @@ stroke_name: circle
 # If non-null, takes precedence over stroke_name.
 stroke_dataset: null
 
+# "pixel": renderer predicts RGBA images directly.
+# "latent": renderer predicts VAE latents; dataset must have pre-encoded latents
+#           (run create_stroke_dataset.py first). VAE is loaded for vis only.
+output_space: pixel
+
+# HuggingFace VAE model ID used for decoding in latent mode.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
+
 training:
   epochs: 200
   batch_size: 64
