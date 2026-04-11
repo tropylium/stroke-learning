@@ -7,7 +7,7 @@ import hydra
 import torch
 import yaml
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from torch.utils.data import DataLoader, Subset
 
 import wandb
@@ -27,6 +27,7 @@ class TrainingConfig(BaseModel):
     train_size: int
     test_size: int
     loss: str = "mse"
+    scheduler: Literal["constant", "cosine"] = "constant"
 
 
 class WandbConfig(BaseModel):
@@ -60,6 +61,26 @@ class StrokeRenderingV2Config(BaseModel):
     #           for evaluation visualisation only — not used during training.
     output_space: Literal["pixel", "latent"] = "pixel"
     vae_model_id: str = "stabilityai/sd-vae-ft-mse"
+
+    @model_validator(mode="after")
+    def _validate_output_space(self):
+        renderer_type = self.stroke_renderer.get("type", "")
+        if self.output_space == "latent" and renderer_type == "naive_cnn":
+            raise ValueError(
+                "stroke_renderer='naive_cnn' is not compatible with output_space='latent'. "
+                "Use stroke_renderer=latent_cnn instead."
+            )
+        if self.output_space == "pixel" and renderer_type == "latent_cnn":
+            raise ValueError(
+                "stroke_renderer='latent_cnn' is not compatible with output_space='pixel'. "
+                "Use stroke_renderer=naive_cnn instead."
+            )
+        if self.output_space == "latent" and self.training.loss != "mse":
+            raise ValueError(
+                f"loss='{self.training.loss}' is not compatible with output_space='latent' — "
+                "latent channels have no spatial/alpha semantics. Use loss='mse'."
+            )
+        return self
 
 
 def _setup_run_dir(name: str) -> Path:
@@ -98,21 +119,11 @@ def main(hydra_cfg: DictConfig) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
-    # Load dataset
-    full_dataset = setup_dataset(cfg.stroke_dataset, cfg.stroke_name, logger, device=device)
-
-    # Validate output_space requirements
-    if cfg.output_space == "latent":
-        if not full_dataset.has_latents:
-            raise ValueError(
-                "output_space='latent' requires a dataset with pre-encoded latents. "
-                "Re-run create_stroke_dataset.py to generate them."
-            )
-        if cfg.training.loss == "balanced":
-            raise ValueError(
-                "loss='balanced' is not compatible with output_space='latent' — "
-                "latent channels have no alpha semantics. Use loss='mse' instead."
-            )
+    # Load dataset — mode is derived from output_space (latent → only latents, pixel → only images)
+    full_dataset = setup_dataset(
+        cfg.stroke_dataset, cfg.stroke_name, logger, device=device,
+        output_space=cfg.output_space,
+    )
 
     # Enrich config with full stroke dataset metadata for reproducibility
     cfg = cfg.model_copy(update={"stroke_dataset": full_dataset.config.to_dict()})
@@ -147,14 +158,17 @@ def main(hydra_cfg: DictConfig) -> None:
         vae = load_autoencoder(cfg.vae_model_id).to(device)
         logger.info("VAE loaded.")
 
-    # Optimizer + cosine annealing scheduler
     optimizer = torch.optim.Adam(
         list(embedder.parameters()) + list(renderer.parameters()),
         lr=cfg.training.learning_rate,
     )
-    # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-    #     optimizer, T_max=cfg.training.epochs
-    # )
+    if cfg.training.scheduler == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=cfg.training.epochs
+        )
+    else:
+        scheduler = None
+    logger.info(f"LR scheduler: {cfg.training.scheduler}")
 
     # Save config (before training so it's always present even on crash)
     with open(run_dir / "config.yaml", "w") as f:
@@ -209,9 +223,11 @@ def main(hydra_cfg: DictConfig) -> None:
             loss_fn=loss_fn,
             output_space=cfg.output_space,
         )
-        # scheduler.step()
-        # current_lr = scheduler.get_last_lr()[0]
-        current_lr = cfg.training.learning_rate
+        if scheduler is not None:
+            scheduler.step()
+            current_lr = scheduler.get_last_lr()[0]
+        else:
+            current_lr = cfg.training.learning_rate
 
         if epoch % cfg.wandb.log_interval == 0:
             wandb.log({"train_loss": train_loss, "lr": current_lr}, step=epoch)

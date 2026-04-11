@@ -1,0 +1,11 @@
+type: latent_cnn
+
+# Channel width of stage A; each subsequent stage halves this value.
+# Must be divisible by 8 (GroupNorm num_groups).
+base_channels: 128
+
+# Number of ResBlocks per stage.
+num_res_blocks: 4
+
+# image_size and image_channels are injected at runtime (must be 32 and 4).
+# embedding_dim is injected at runtime from the stroke embedder.

@@ -1,6 +1,6 @@
 defaults:
   - stroke_embedder: naive
-  - stroke_renderer: naive_cnn
+  - stroke_renderer: latent_cnn
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -18,7 +18,7 @@ stroke_dataset: null
 # "pixel": renderer predicts RGBA images directly.
 # "latent": renderer predicts VAE latents; dataset must have pre-encoded latents
 #           (run create_stroke_dataset.py first). VAE is loaded for vis only.
-output_space: pixel
+output_space: latent
 
 # HuggingFace VAE model ID used for decoding in latent mode.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
@@ -26,10 +26,11 @@ vae_model_id: "stabilityai/sd-vae-ft-mse"
 training:
   epochs: 200
   batch_size: 64
-  learning_rate: 1.0e-2
+  learning_rate: 1.0e-3
   train_size: 9000
   test_size: 1000
   loss: mse  # "mse" or "balanced" (equal-weight foreground/background)
+  scheduler: cosine  # "constant" (fixed lr) or "cosine" (CosineAnnealingLR)
 
 # stroke_embedder and stroke_renderer are composed via defaults above.
 # Override on CLI with e.g.: stroke_embedder=mlp stroke_renderer=naive_cnn

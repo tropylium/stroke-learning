@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import drawsvg
 import numpy as np
@@ -16,6 +16,12 @@ from .utils import drawsvg_to_pil, vae_decode, vae_encode_rgba
 IMAGE_TYPE = "RGBA"
 IMAGE_CHANNELS = 4
 LATENT_ENCODE_BATCH_SIZE = 64
+
+# Controls which arrays are loaded into memory and returned by __getitem__.
+#   "images"  — only images (params, image)
+#   "latents" — only latents (params, latent); raises if latents.npz is absent
+#   "all"     — both         (params, image, latent); raises if latents.npz is absent
+StrokeDatasetMode = Literal["images", "latents", "all"]
 
 
 class StrokeDatasetConfig(BaseModel):
@@ -75,6 +81,7 @@ class StrokeDataset(Dataset):
         logger: logging.Logger,
         device: torch.device = None,
         input_config: StrokeDatasetConfig = None,
+        mode: "StrokeDatasetMode" = "images",
     ) -> "StrokeDataset":
         """Load a stroke dataset from a directory.
 
@@ -83,6 +90,7 @@ class StrokeDataset(Dataset):
             logger: Logger for informational messages.
             device: Device to load tensors onto (default: CPU).
             input_config: Optional config to validate against the saved one.
+            mode: Which arrays to load — "images", "latents", or "all".
         """
         config = StrokeDatasetConfig.load(save_dir / cls.CONFIG_FILE)
         if input_config is not None and config != input_config:
@@ -91,7 +99,7 @@ class StrokeDataset(Dataset):
                 f"  expected: {input_config}\n"
                 f"  loaded:   {config}"
             )
-        return cls(config, logger, device)
+        return cls(config, logger, device, mode=mode)
 
     @classmethod
     def generate_and_save(
@@ -176,6 +184,7 @@ class StrokeDataset(Dataset):
         config: StrokeDatasetConfig,
         logger: logging.Logger,
         device: torch.device = None,
+        mode: "StrokeDatasetMode" = "images",
     ):
         """Load a stroke dataset into memory.
 
@@ -183,14 +192,21 @@ class StrokeDataset(Dataset):
             config: Dataset configuration.
             logger: Logger for informational messages.
             device: Device to load tensors onto (default: CPU).
+            mode: Which arrays to load and return from ``__getitem__``:
+                  "images"  → load only images,  returns (params, image)
+                  "latents" → load only latents, returns (params, latent)
+                  "all"     → load both,          returns (params, image, latent)
+                  "latents" and "all" raise ``FileNotFoundError`` when latents.npz
+                  is absent.
         """
         self.config = config
+        self.mode = mode
         self.device = device if device is not None else torch.device("cpu")
 
         stroke_cls = config.stroke_cls
         num_params = len(stroke_cls._field_annotations)
 
-        # params: (N, num_params, 4)
+        # params: (N, num_params, 4) — always loaded
         self.stroke_param_tensors: torch.Tensor = torch.load(
             config.save_dir / self.PARAMS_FILE,
             map_location=self.device,
@@ -202,31 +218,38 @@ class StrokeDataset(Dataset):
         )
 
         # images: (N, H, W, 4) uint8 → (N, 4, H, W) float [0, 1]
-        images_np = np.load(config.save_dir / self.IMAGES_FILE)["images"]
-        expected_shape = (config.length, config.image_size, config.image_size, IMAGE_CHANNELS)
-        assert images_np.shape == expected_shape, (
-            f"Expected images shape {expected_shape}, got {images_np.shape}"
-        )
-        assert images_np.dtype == np.uint8
+        if mode in ("images", "all"):
+            images_np = np.load(config.save_dir / self.IMAGES_FILE)["images"]
+            expected_shape = (config.length, config.image_size, config.image_size, IMAGE_CHANNELS)
+            assert images_np.shape == expected_shape, (
+                f"Expected images shape {expected_shape}, got {images_np.shape}"
+            )
+            assert images_np.dtype == np.uint8
+            self.image_tensors: torch.Tensor | None = (
+                torch.from_numpy(images_np).permute(0, 3, 1, 2).to(self.device).float() / 255.0
+            )
+        else:
+            self.image_tensors = None
 
-        self.image_tensors: torch.Tensor = (
-            torch.from_numpy(images_np).permute(0, 3, 1, 2).to(self.device).float() / 255.0
-        )
-
-        # latents: (N, 4, H//8, W//8) float32 — optional, present when pre-encoded
-        latents_path = config.save_dir / self.LATENTS_FILE
-        if latents_path.exists():
+        # latents: (N, 4, H//8, W//8) float32
+        if mode in ("latents", "all"):
+            latents_path = config.save_dir / self.LATENTS_FILE
+            if not latents_path.exists():
+                raise FileNotFoundError(
+                    f"Dataset mode='{mode}' requires latents.npz but it was not found at "
+                    f"{latents_path}. Re-run create_stroke_dataset.py to generate latents."
+                )
             latents_np = np.load(latents_path)["latents"]
             self.latent_tensors: torch.Tensor | None = torch.from_numpy(latents_np).to(self.device)
         else:
             self.latent_tensors = None
 
-        logger.info(
-            f"Dataset loaded: {config.length} samples "
-            f"(params: {self.stroke_param_tensors.shape}, "
-            f"images: {self.image_tensors.shape}"
-            + (f", latents: {self.latent_tensors.shape})" if self.latent_tensors is not None else ")")
-        )
+        parts = [f"params: {self.stroke_param_tensors.shape}"]
+        if self.image_tensors is not None:
+            parts.append(f"images: {self.image_tensors.shape}")
+        if self.latent_tensors is not None:
+            parts.append(f"latents: {self.latent_tensors.shape}")
+        logger.info(f"Dataset loaded [{mode}]: {config.length} samples ({', '.join(parts)})")
 
     @property
     def num_params(self) -> int:
@@ -242,20 +265,25 @@ class StrokeDataset(Dataset):
     def __getitem__(
         self, index: int
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (stroke_params, image) or (stroke_params, image, latent).
+        """Return a tuple determined by the dataset mode.
 
         Returns:
+            mode="images":  (stroke_params, image)
+            mode="latents": (stroke_params, latent)
+            mode="all":     (stroke_params, image, latent)
+
+        Where:
             stroke_params: (num_params, 4) — structured parameter tensor
             image:         (4, H, W) float in [0, 1]
-            latent:        (4, H//8, W//8) float — only present when ``has_latents`` is True
+            latent:        (4, H//8, W//8) float
         """
-        # if self.latent_tensors is not None:
-        #     return (
-        #         self.stroke_param_tensors[index],
-        #         self.image_tensors[index],
-        #         self.latent_tensors[index],
-        #     )
-        return self.stroke_param_tensors[index], self.image_tensors[index]
+        params = self.stroke_param_tensors[index]
+        if self.mode == "images":
+            return params, self.image_tensors[index]
+        if self.mode == "latents":
+            return params, self.latent_tensors[index]
+        # mode == "all"
+        return params, self.image_tensors[index], self.latent_tensors[index]
 
 
 # ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@ from .model import (
     get_stroke_renderer_class,
     register_stroke_renderer,
 )
-from .models import AdaLNCNN, AdaLNCNNConfig, NaiveCNN, NaiveCNNConfig
+from .models import AdaLNCNN, AdaLNCNNConfig, LatentCNN, LatentCNNConfig, NaiveCNN, NaiveCNNConfig
 
 __all__ = [
     "StrokeRenderer",
@@ -16,6 +16,8 @@ __all__ = [
     "build_stroke_renderer",
     "AdaLNCNN",
     "AdaLNCNNConfig",
+    "LatentCNN",
+    "LatentCNNConfig",
     "NaiveCNN",
     "NaiveCNNConfig",
 ]

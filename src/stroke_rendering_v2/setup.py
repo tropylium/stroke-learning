@@ -25,18 +25,24 @@ def setup_dataset(
     stroke_name: str,
     logger: logging.Logger,
     device: torch.device = None,
+    output_space: str = "pixel",
 ) -> StrokeDataset:
     """Load StrokeDataset from disk.
 
     Resolves the dataset directory in priority order:
       1. stroke_dataset["save_dir"] — used when non-None (e.g. saved run config).
       2. stroke_name — shorthand that maps to "strokes/{stroke_name}".
+
+    The dataset mode is derived from output_space:
+      "pixel"  → mode="images"  (only images loaded; latents skipped)
+      "latent" → mode="latents" (only latents loaded; images skipped)
     """
     if stroke_dataset:
         save_dir = Path(stroke_dataset["save_dir"])
     else:
         save_dir = Path(f"strokes/{stroke_name}")
-    return StrokeDataset.load_from_dir(save_dir, logger=logger, device=device)
+    mode = "latents" if output_space == "latent" else "images"
+    return StrokeDataset.load_from_dir(save_dir, logger=logger, device=device, mode=mode)
 
 
 def setup_models(
@@ -145,10 +151,10 @@ def train_epoch(
     embedder.train()
     renderer.train()
     total_loss = 0.0
-    for batch in dataloader:
-        stroke_params = batch[0].to(device)
+    for stroke_params, target in dataloader:
+        stroke_params = stroke_params.to(device)
         # In latent mode, batch[2] is the pre-encoded VAE latent; batch[1] (image) is unused.
-        target = batch[2].to(device) if output_space == "latent" else batch[1].to(device)
+        target = target.to(device)
         optimizer.zero_grad()
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
@@ -190,9 +196,9 @@ def evaluate(
     total_loss = 0.0
     last_targets = last_preds = None
 
-    for batch in dataloader:
-        stroke_params = batch[0].to(device)
-        target = batch[2].to(device) if output_space == "latent" else batch[1].to(device)
+    for stroke_params, target in dataloader:
+        stroke_params = stroke_params.to(device)
+        target = target.to(device)
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
         total_loss += loss_fn(pred, target).item()
