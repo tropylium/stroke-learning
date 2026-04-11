@@ -72,6 +72,14 @@ def setup_models(
 
     embedder = build_stroke_embedder({**stroke_embedder, "num_stroke_params": num_stroke_params})
 
+    if embedder.num_tokens() > 1 and stroke_renderer.get("type") != "dit_renderer":
+        raise ValueError(
+            f"Stroke embedder '{stroke_embedder.get('type')}' produces "
+            f"{embedder.num_tokens()} tokens, but renderer "
+            f"'{stroke_renderer.get('type')}' only supports single-token embeddings. "
+            f"Only 'dit_renderer' supports multi-token stroke embeddings."
+        )
+
     renderer = build_stroke_renderer({
         **stroke_renderer,
         "embedding_dim": embedder.embedding_dim(),
