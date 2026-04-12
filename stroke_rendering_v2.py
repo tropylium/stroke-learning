@@ -11,10 +11,16 @@ from pydantic import BaseModel, model_validator
 from torch.utils.data import DataLoader, Subset
 
 import wandb
-from src.stroke_rendering_v2.setup import (evaluate, get_loss_fn,
-                                           load_checkpoint, save_checkpoint,
-                                           setup_dataset, setup_models,
-                                           train_epoch)
+from src.stroke_rendering_v2.setup import (
+    evaluate,
+    get_loss_fn,
+    load_checkpoint,
+    save_checkpoint,
+    setup_augment,
+    setup_dataset,
+    setup_models,
+    train_epoch,
+)
 from src.strokes_v2 import load_autoencoder
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
@@ -151,6 +157,7 @@ def main(hydra_cfg: DictConfig) -> None:
         cfg.stroke_embedder, cfg.stroke_renderer, full_dataset, logger,
         output_space=cfg.output_space,
     )
+    augment = setup_augment(embedder, logger)
     embedder = embedder.to(device)
     renderer = renderer.to(device)
 
@@ -208,11 +215,15 @@ def main(hydra_cfg: DictConfig) -> None:
     for epoch in range(cfg.training.epochs + 1):
         if epoch % cfg.wandb.test_interval == 0:
             test_loss, vis_grid = evaluate(
-                embedder, renderer, test_loader, device,
+                embedder,
+                renderer,
+                test_loader,
+                device,
                 vis_batch_size=cfg.wandb.vis_batch_size,
                 loss_fn=loss_fn,
                 output_space=cfg.output_space,
                 vae=vae,
+                augment=augment,
             )
             log = {"test_loss": test_loss}
             if vis_grid is not None:
@@ -224,9 +235,14 @@ def main(hydra_cfg: DictConfig) -> None:
         if epoch >= cfg.training.epochs:
             break
         train_loss = train_epoch(
-            embedder, renderer, train_loader, optimizer, device,
+            embedder,
+            renderer,
+            train_loader,
+            optimizer,
+            device,
             loss_fn=loss_fn,
             output_space=cfg.output_space,
+            augment=augment,
         )
         if scheduler is not None:
             scheduler.step()
@@ -243,9 +259,13 @@ def main(hydra_cfg: DictConfig) -> None:
 
     # Final evaluation and save
     final_test_loss = evaluate(
-        embedder, renderer, test_loader, device,
+        embedder,
+        renderer,
+        test_loader,
+        device,
         loss_fn=loss_fn,
         output_space=cfg.output_space,
+        augment=augment,
     )
     wandb.log({"final_test_loss": final_test_loss}, step=cfg.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")

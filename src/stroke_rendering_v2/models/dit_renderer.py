@@ -152,6 +152,14 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         H = cfg.hidden_size
         dev = stroke_tokens.device
 
+        if num_stroke_tokens != cfg.num_stroke_tokens:
+            raise ValueError(
+                f"DiTRenderer expected {cfg.num_stroke_tokens} stroke token(s) "
+                f"(from config.num_stroke_tokens), but received {num_stroke_tokens}. "
+                f"Set dit_renderer.num_stroke_tokens to match the stroke embedder's "
+                f"num_tokens() value."
+            )
+
         # ---- Add token-type embedding to stroke tokens (type 1) ----------
         stroke_type = torch.ones(num_stroke_tokens, dtype=torch.long, device=dev)
         stroke_tokens = stroke_tokens + self.token_type_embed(stroke_type)

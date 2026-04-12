@@ -1,6 +1,6 @@
 defaults:
   - stroke_embedder: fourier
-  - stroke_renderer: latent_cnn
+  - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled

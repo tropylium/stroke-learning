@@ -21,6 +21,8 @@ from .stroke_embedders import (
     AttentionEmbedderConfig,
     MLPEmbedder,
     MLPEmbedderConfig,
+    ParamTokenEmbedder,
+    ParamTokenEmbedderConfig,
 )
 from .stroke_params import (Color, ColorGen, Length, LengthGen, Position,
                             PositionGen, Special, SpecialGen, StrokeParameter,
@@ -56,6 +58,8 @@ __all__ = [
     "AttentionEmbedderConfig",
     "MLPEmbedder",
     "MLPEmbedderConfig",
+    "ParamTokenEmbedder",
+    "ParamTokenEmbedderConfig",
     "get_stroke_class",
     "get_stroke_embedder_class",
     "build_stroke_embedder",
