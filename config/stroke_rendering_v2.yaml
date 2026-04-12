@@ -31,9 +31,7 @@ training:
   test_size: 1000
   loss: mse  # "mse" or "balanced" (equal-weight foreground/background)
   scheduler: cosine  # "constant" (fixed lr) or "cosine" (CosineAnnealingLR)
-
-# stroke_embedder and stroke_renderer are composed via defaults above.
-# Override on CLI with e.g.: stroke_embedder=mlp stroke_renderer=naive_cnn
+  weight_decay: 1e-3  
 
 wandb:
   disabled: false

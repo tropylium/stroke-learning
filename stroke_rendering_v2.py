@@ -29,6 +29,7 @@ class TrainingConfig(BaseModel):
     test_size: int
     loss: str = "mse"
     scheduler: Literal["constant", "cosine"] = "constant"
+    weight_decay: float = 1e-3
 
 
 class WandbConfig(BaseModel):
@@ -160,9 +161,10 @@ def main(hydra_cfg: DictConfig) -> None:
         vae = load_autoencoder(cfg.vae_model_id).to(device)
         logger.info("VAE loaded.")
 
-    optimizer = torch.optim.Adam(
+    optimizer = torch.optim.AdamW(
         list(embedder.parameters()) + list(renderer.parameters()),
         lr=cfg.training.learning_rate,
+        weight_decay=cfg.training.weight_decay,
     )
     if cfg.training.scheduler == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(

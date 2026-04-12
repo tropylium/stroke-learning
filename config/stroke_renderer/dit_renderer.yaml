@@ -19,4 +19,7 @@ num_stroke_tokens: 1
 # Positional embedding for image tokens.
 #   "learned" — trained nn.Parameter; works well for small fixed-size grids.
 #   "sincos"  — fixed 2D sinusoidal encoding (no gradient).
-pos_embed_type: learned
+pos_embed_type: sincos
+
+# Dropout rate applied to attention weights and residual paths (0.0 = disabled).
+dropout: 0.1

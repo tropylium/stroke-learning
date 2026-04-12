@@ -41,6 +41,7 @@ class DiTRendererConfig(StrokeRendererConfig):
     # "learned" — nn.Parameter initialised to zero; trains freely.
     # "sincos"  — fixed 2D sinusoidal encoding (no gradient); good prior for
     #             large / variable grids but may under-resolve small ones.
+    dropout: float = 0.1  # dropout applied to attention weights and residual paths
 
     @model_validator(mode="after")
     def _validate(self):
@@ -107,9 +108,12 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         )
 
         # ---- Transformer body -------------------------------------------
-        self.blocks = nn.ModuleList([
-            DiTBlock(H, config.num_heads) for _ in range(config.num_layers)
-        ])
+        self.blocks = nn.ModuleList(
+            [
+                DiTBlock(H, config.num_heads, config.dropout)
+                for _ in range(config.num_layers)
+            ]
+        )
 
         # ---- Final layer ------------------------------------------------
         self.final_layer = FinalLayer(H, config.patch_size, config.image_channels)
@@ -252,17 +256,23 @@ class DiTBlock(nn.Module):
     acts as an identity residual — making zero-conditioning equivalent to
     no conditioning.
     """
-    def __init__(self, hidden_size: int, num_heads: int):
+    def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.attn = nn.MultiheadAttention(hidden_size, num_heads, batch_first=True)
+        # dropout here applies to attention weights
+        self.attn = nn.MultiheadAttention(
+            hidden_size, num_heads, dropout=dropout, batch_first=True
+        )
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         mlp_hidden = int(hidden_size * _MLP_RATIO)
         self.mlp = nn.Sequential(
             nn.Linear(hidden_size, mlp_hidden),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(mlp_hidden, hidden_size),
         )
+        # Residual dropout applied after attention and MLP before the gated add
+        self.drop = nn.Dropout(dropout)
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
             nn.Linear(hidden_size, 6 * hidden_size, bias=True),
@@ -281,8 +291,10 @@ class DiTBlock(nn.Module):
         )
         x_norm = modulate(self.norm1(x), shift_msa, scale_msa)
         attn_out, _ = self.attn(x_norm, x_norm, x_norm)
-        x = x + gate_msa.unsqueeze(1) * attn_out
-        x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        x = x + gate_msa.unsqueeze(1) * self.drop(attn_out)
+        x = x + gate_mlp.unsqueeze(1) * self.drop(
+            self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        )
         return x
 
 
