@@ -121,11 +121,15 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
         # Build linear layers dynamically using UpScale
         self.upscale_layers = nn.ModuleList()
 
+        # When conditioned, the stroke embedding and the conditioning vector are
+        # concatenated before the first linear layer.
+        first_dim = config.embedding_dim + (config.cond_dim or 0)
+
         # Calculate dimensions for linear layers (exponentially growing from hidden_dim)
         expansion_dims = [config.transition_hidden_dim]
         for i in range(config.num_linear_layers - 1):
             expansion_dims.append(int(expansion_dims[-1] // 2))
-        dims = [config.embedding_dim] + expansion_dims[::-1]
+        dims = [first_dim] + expansion_dims[::-1]
 
         # Create UpScale layers
         for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
@@ -162,6 +166,12 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
         # embedding: (B, 1, embedding_dim) — squeeze token dim for linear layers
         x = embedding.squeeze(1)
 
+        if self.config.cond_dim is not None:
+            if cond is None:
+                cond = torch.zeros(x.shape[0], self.config.cond_dim,
+                                   device=x.device, dtype=x.dtype)
+            x = torch.cat([x, cond], dim=-1)
+
         for upscale in self.upscale_layers:
             x = upscale(x)
 
@@ -179,3 +189,17 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
 
         # Apply final activation
         return torch.sigmoid(x)
+
+    def _adapt_unconditioned_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Zero-pad the first linear weight to accommodate the new cond_dim columns."""
+        key = "upscale_layers.0.fc.weight"
+        old_w = state_dict[key]                          # (out, embedding_dim)
+        pad = torch.zeros(
+            old_w.shape[0], self.config.cond_dim,
+            dtype=old_w.dtype, device=old_w.device,
+        )
+        state_dict[key] = torch.cat([old_w, pad], dim=1)  # (out, embedding_dim + cond_dim)
+        return state_dict

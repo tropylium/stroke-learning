@@ -188,6 +188,23 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         x = self.final_layer(x, c)                    # (B, num_patches, p²·C)
         return self._unpatchify(x)                    # (B, C, H, W)
 
+    def _adapt_unconditioned_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Insert zero-initialised cond_proj weights so strict loading succeeds.
+
+        The pretrained unconditioned DiT has no cond_proj module.  The new
+        conditioned model adds cond_proj: Linear(cond_dim, hidden_size).
+        Zero-initialising both weight and bias ensures the conditioning signal
+        has no effect at the start of fine-tuning (the adaLN modulation is
+        already zero-initialised in _init_weights, reinforcing this).
+        """
+        assert self.cond_proj is not None, "cond_proj must exist when cond_dim is set"
+        state_dict["cond_proj.weight"] = torch.zeros_like(self.cond_proj.weight)
+        state_dict["cond_proj.bias"] = torch.zeros_like(self.cond_proj.bias)
+        return state_dict
+
     def _unpatchify(self, x: torch.Tensor) -> torch.Tensor:
         """(B, num_patches, patch_size² * C) → (B, C, image_size, image_size)."""
         B = x.shape[0]

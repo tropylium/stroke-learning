@@ -39,6 +39,57 @@ class StrokeRenderer(nn.Module, ABC, Generic[CFG]):
         """
         raise NotImplementedError
 
+    # ------------------------------------------------------------------
+    # Conditioning adaptation
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_unconditioned(
+        cls,
+        config: CFG,
+        cond_dim: int,
+        state_dict: dict[str, torch.Tensor],
+    ) -> "StrokeRenderer":
+        """Build a conditioned model from an unconditioned pretrained state dict.
+
+        Derives the conditioned config by injecting cond_dim into the original
+        unconditioned config, constructs the renderer, then surgically adapts
+        the pretrained state dict via _adapt_unconditioned_state_dict() so it
+        can be loaded with strict=True.  New conditioning weights are
+        zero-initialised so the model behaves identically to the pretrained
+        checkpoint at the start of fine-tuning.
+
+        Args:
+            config:     Original unconditioned renderer config (cond_dim=None).
+            cond_dim:   Dimension of the conditioning vector to add.
+            state_dict: State dict from the pretrained unconditioned checkpoint.
+
+        Returns:
+            The conditioned model with pretrained weights loaded.
+        """
+        cond_config = config.model_copy(update={"cond_dim": cond_dim})
+        model = cls(cond_config)
+        adapted = model._adapt_unconditioned_state_dict(dict(state_dict))
+        model.load_state_dict(adapted, strict=True)
+        return model
+
+    def _adapt_unconditioned_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Surgically adapt a pretrained unconditioned state dict for this model.
+
+        Subclasses must override this to handle any weight-shape changes or
+        new keys introduced by adding conditioning.  The returned dict is
+        loaded with strict=True, so all current model keys must be present.
+
+        The default implementation raises NotImplementedError.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement _adapt_unconditioned_state_dict. "
+            "Override this method to support from_unconditioned()."
+        )
+
 
 # ---------------------------------------------------------------------------
 # Registry

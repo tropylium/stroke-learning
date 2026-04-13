@@ -99,9 +99,11 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
         super().__init__(config)
 
         C = config.base_channels
-        # Linear head: embedding → C*16 (matching the reshape target C×4×4)
+        # When conditioned, the stroke embedding and conditioning vector are
+        # concatenated before the linear head.
+        first_dim = config.embedding_dim + (config.cond_dim or 0)
         self.linear = nn.Sequential(
-            nn.Linear(config.embedding_dim, C * _LATENT_SPATIAL_START ** 2),
+            nn.Linear(first_dim, C * _LATENT_SPATIAL_START ** 2),
             nn.SiLU(),
         )
 
@@ -123,6 +125,13 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
     def forward(self, embedding: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
         # embedding: (B, 1, embedding_dim) — squeeze token dim for linear layers
         x = embedding.squeeze(1)
+
+        if self.config.cond_dim is not None:
+            if cond is None:
+                cond = torch.zeros(x.shape[0], self.config.cond_dim,
+                                   device=x.device, dtype=x.dtype)
+            x = torch.cat([x, cond], dim=-1)
+
         x = self.linear(x)
         x = x.view(-1, self.config.base_channels, _LATENT_SPATIAL_START, _LATENT_SPATIAL_START)
 
@@ -136,3 +145,17 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
         x = self.up_c(x)
 
         return self.head(x)
+
+    def _adapt_unconditioned_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Zero-pad the linear head weight to accommodate the new cond_dim columns."""
+        key = "linear.0.weight"
+        old_w = state_dict[key]                          # (C*16, embedding_dim)
+        pad = torch.zeros(
+            old_w.shape[0], self.config.cond_dim,
+            dtype=old_w.dtype, device=old_w.device,
+        )
+        state_dict[key] = torch.cat([old_w, pad], dim=1)  # (C*16, embedding_dim + cond_dim)
+        return state_dict
