@@ -1,0 +1,145 @@
+"""
+Dataset for the v2 example-based learning task.
+
+Each data point consists of:
+  - num_examples (latent, params) pairs drawn from a single stroke dataset
+  - num_query query latents
+  - the query stroke params as the prediction targets
+
+All stroke param tensors are padded with Null rows to max_num_params.
+The dataset always operates on pre-computed VAE latents (requires latents.npz).
+"""
+
+import logging
+
+import torch
+from pydantic import BaseModel, model_validator
+from torch.utils.data import Dataset
+
+from src.strokes_v2.augments.pad import Pad, PadConfig
+from src.strokes_v2.stroke_dataset import StrokeDataset
+
+
+class ExampleLearningV2DatasetConfig(BaseModel):
+    model_config = {"arbitrary_types_allowed": True}
+
+    stroke_datasets: list[StrokeDataset]
+    num_examples: int
+    num_query: int
+    max_num_params: int
+    length: int
+    seed: int
+
+    @model_validator(mode="after")
+    def _validate(self):
+        if self.num_examples < 1:
+            raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
+        if self.num_query < 1:
+            raise ValueError(f"num_query must be >= 1, got {self.num_query}")
+        return self
+
+
+class ExampleLearningV2Dataset(Dataset):
+    """Few-shot example learning dataset backed by VAE latents.
+
+    Wraps one or more v2 StrokeDatasets (all loaded with latents).  Each data
+    point randomly picks one stroke dataset, then samples num_examples + num_query
+    indices from it.  Stroke param tensors are padded with Null rows to a common
+    max_num_params length so that all items in a DataLoader batch collate cleanly.
+
+    Returns:
+        stroke_idx:      int — index into config.stroke_datasets
+        example_latents: (num_examples, C, H, W)  — VAE latents for example images
+        example_params:  (num_examples, max_num_params, 4)
+        query_latents:   (num_query, C, H, W)     — VAE latents for query images
+        query_params:    (num_query, max_num_params, 4)
+
+    RNG is seeded per (index, epoch) for full reproducibility.
+    """
+
+    def __init__(
+        self,
+        config: ExampleLearningV2DatasetConfig,
+        logger: logging.Logger,
+        epoch: int = 0,
+        seed_hash: int | None = None,
+    ):
+        self.config = config
+        self.epoch = epoch
+
+        # Validate that every dataset has latents loaded.
+        for i, ds in enumerate(config.stroke_datasets):
+            if not ds.has_latents:
+                raise ValueError(
+                    f"stroke_datasets[{i}] (stroke_name='{ds.config.stroke_name}') "
+                    f"has no latents loaded. Load with mode='latents' or mode='all'."
+                )
+
+        # Validate max_num_params covers all stroke types.
+        for i, ds in enumerate(config.stroke_datasets):
+            actual = ds.num_params
+            if actual > config.max_num_params:
+                raise ValueError(
+                    f"stroke_datasets[{i}] (stroke_name='{ds.config.stroke_name}') "
+                    f"has num_params={actual} which exceeds "
+                    f"max_num_params={config.max_num_params}."
+                )
+
+        self.pad = Pad(PadConfig(max_length=config.max_num_params))
+
+        self.effective_seed = (
+            config.seed
+            if seed_hash is None
+            else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
+        )
+
+        logger.info(
+            f"ExampleLearningV2Dataset ready: {config.length} data points, "
+            f"{config.num_examples} examples + {config.num_query} queries per point, "
+            f"max_num_params={config.max_num_params}, "
+            f"{len(config.stroke_datasets)} stroke type(s)"
+        )
+
+    def update_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.config.length
+
+    def __getitem__(self, index: int):
+        """
+        Returns:
+            stroke_idx:      int
+            example_latents: (num_examples, C, H, W)
+            example_params:  (num_examples, max_num_params, 4)
+            query_latents:   (num_query, C, H, W)
+            query_params:    (num_query, max_num_params, 4)
+        """
+        rng = torch.Generator(device="cpu").manual_seed(
+            self.effective_seed + index + self.epoch * self.config.length
+        )
+
+        # Pick a stroke dataset for this sample.
+        stroke_idx = int(
+            torch.randint(len(self.config.stroke_datasets), (1,), generator=rng).item()
+        )
+        ds = self.config.stroke_datasets[stroke_idx]
+
+        n = self.config.num_examples + self.config.num_query
+        indices = torch.randint(len(ds), (n,), generator=rng)
+
+        # Gather latents: (n, C, H, W)
+        latents = ds.latent_tensors[indices]
+
+        # Gather params: (n, num_params, 4) → pad → (n, max_num_params, 4)
+        params = ds.stroke_param_tensors[indices]          # (n, num_params, 4)
+        params = self.pad.tensor_forward(params)           # (n, max_num_params, 4)
+
+        ne = self.config.num_examples
+        return (
+            stroke_idx,
+            latents[:ne],           # example_latents: (num_examples, C, H, W)
+            params[:ne],            # example_params:  (num_examples, max_num_params, 4)
+            latents[ne:],           # query_latents:   (num_query, C, H, W)
+            params[ne:],            # query_params:    (num_query, max_num_params, 4)
+        )

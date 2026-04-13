@@ -1,0 +1,57 @@
+defaults:
+  - stroke_embedder: fourier
+  - stroke_renderer: dit_renderer
+  - image_embedder: latent_patch
+  - example_learner: pooling_transformer
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Optional run name (appended to the run directory timestamp).
+name: ""
+
+# Stroke dataset paths (list of directories containing config.yaml + latents.npz).
+# Each entry is a path relative to the workspace root.
+stroke_dataset_dirs: []
+
+# Number of support (example) pairs shown to the ExampleLearner per data point.
+# Must match example_learner.num_examples.
+num_examples: 5
+
+# Number of query strokes the renderer must predict per data point.
+# Using > 1 forces the ExampleLearner to encode general stroke behaviour
+# rather than just memorising the specific examples.
+num_query: 3
+
+# Maximum number of stroke parameters across all loaded stroke types (padding target).
+max_num_params: 8
+
+# HuggingFace VAE model ID — used to decode renderer latent outputs for visualisation.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
+
+training:
+  epochs: 200
+  batch_size: 32
+  learning_rate: 1.0e-4
+  train_size: 9000
+  test_size: 1000
+  scheduler: cosine   # "constant" or "cosine"
+  weight_decay: 1.0e-4
+
+wandb:
+  disabled: false
+  project: "stroke-learning|example-learning-v2"
+  entity: null
+  name: null
+  tags: []
+  notes: null
+  log_interval: 1
+  test_interval: 20
+  vis_batch_size: 8
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
