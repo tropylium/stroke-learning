@@ -1,6 +1,4 @@
 defaults:
-  - stroke_embedder: fourier
-  - stroke_renderer: dit_renderer
   - image_embedder: latent_patch
   - example_learner: pooling_transformer
   - _self_
@@ -10,33 +8,65 @@ defaults:
 # Optional run name (appended to the run directory timestamp).
 name: ""
 
-# Stroke dataset paths (list of directories containing config.yaml + latents.npz).
-# Each entry is a path relative to the workspace root.
+# Stroke shorthand: names resolved to strokes/{name} in the default dataset directory.
+# Equivalent to listing the full path in stroke_dataset_dirs.
+strokes: []
+
+# Full dataset directory paths — use when the dataset lives outside strokes/.
+# At least one of strokes / stroke_dataset_dirs must be non-empty.
 stroke_dataset_dirs: []
 
-# Number of support (example) pairs shown to the ExampleLearner per data point.
+# Unseen stroke evaluation (optional).  Same shorthand/full-path conventions.
+# When non-empty, a separate evaluation is run during training to measure
+# out-of-distribution generalisation.  Uses test_size samples.
+unseen_strokes: []
+unseen_stroke_dataset_dirs: []
+
 # Must match example_learner.num_examples.
 num_examples: 5
 
-# Number of query strokes the renderer must predict per data point.
-# Using > 1 forces the ExampleLearner to encode general stroke behaviour
-# rather than just memorising the specific examples.
-num_query: 3
+# Number of query strokes predicted per data point. Higher values force
+# the ExampleLearner to generalise beyond the specific support examples.
+num_query: 1
 
-# Maximum number of stroke parameters across all loaded stroke types (padding target).
-max_num_params: 8
+# Maximum stroke parameter count across all loaded stroke types (padding target).
+# Must equal the pretrained stroke embedder's num_stroke_params.
+max_num_params: 3
 
-# HuggingFace VAE model ID — used to decode renderer latent outputs for visualisation.
+# Seed for the dataset RNG.
+dataset_seed: 42
+
+# HuggingFace VAE model ID — used to decode latent outputs for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
+
+# Path to a completed stroke_rendering_v2 run directory.
+# The stroke embedder and renderer are loaded from this checkpoint.
+pretrained_stroke_rendering_run_dir: ""
+pretrained_checkpoint: "final"
 
 training:
   epochs: 200
-  batch_size: 32
-  learning_rate: 1.0e-4
+  batch_size: 64
+
+  # Linear LR warmup before the main schedule.
+  warmup_epochs: 10
+
+  # "constant" (fixed LR) or "cosine" (CosineAnnealingLR after warmup).
+  scheduler: cosine
+
+  weight_decay: 1.0e-4
+
+  # Gradient clipping (0 = disabled).
+  grad_clip: 1.0
+
   train_size: 9000
   test_size: 1000
-  scheduler: cosine   # "constant" or "cosine"
-  weight_decay: 1.0e-4
+
+  # Per-module learning rates. Initialise all equal; tune independently as needed.
+  lr_stroke_embedder: 1.0e-3
+  lr_image_embedder:  1.0e-3
+  lr_example_learner: 1.0e-3
+  lr_renderer:        1.0e-3
 
 wandb:
   disabled: false
@@ -47,7 +77,7 @@ wandb:
   notes: null
   log_interval: 1
   test_interval: 20
-  vis_batch_size: 8
+  vis_batch_size: 3   # triples shown: [example_0 | gt_query_0 | pred_query_0]
 
 hydra:
   output_subdir: null

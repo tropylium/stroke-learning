@@ -192,17 +192,21 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         self,
         state_dict: dict[str, torch.Tensor],
     ) -> dict[str, torch.Tensor]:
-        """Insert zero-initialised cond_proj weights so strict loading succeeds.
+        """Insert cond_proj weights so strict loading succeeds.
 
         The pretrained unconditioned DiT has no cond_proj module.  The new
         conditioned model adds cond_proj: Linear(cond_dim, hidden_size).
-        Zero-initialising both weight and bias ensures the conditioning signal
-        has no effect at the start of fine-tuning (the adaLN modulation is
-        already zero-initialised in _init_weights, reinforcing this).
+
+        cond_proj keeps its Kaiming-uniform init rather than being zeroed.
+        Zeroing it alongside the zero-init adaLN_modulation weights creates a
+        gradient deadlock (d(loss)/d(cond_proj) = 0 always), permanently
+        preventing the conditioning pathway from activating.  AdaLN-Zero's
+        identity-at-init property is still satisfied since adaLN_modulation
+        output remains zero at init regardless of cond_proj.
         """
         assert self.cond_proj is not None, "cond_proj must exist when cond_dim is set"
-        state_dict["cond_proj.weight"] = torch.zeros_like(self.cond_proj.weight)
-        state_dict["cond_proj.bias"] = torch.zeros_like(self.cond_proj.bias)
+        state_dict["cond_proj.weight"] = self.cond_proj.weight.data.clone()
+        state_dict["cond_proj.bias"] = self.cond_proj.bias.data.clone()
         return state_dict
 
     def _unpatchify(self, x: torch.Tensor) -> torch.Tensor:
