@@ -181,6 +181,81 @@ def get_loss_fn(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tenso
         raise ValueError(f"Unknown loss function: {name}")
 
 
+@torch.no_grad()
+def to_display_rgb(
+    images: torch.Tensor,
+    output_space: str,
+    vae: Any = None,
+) -> torch.Tensor:
+    """Convert model output tensors to RGB float tensors suitable for display.
+
+    Args:
+        images:       (N, C, H, W) tensor — either RGBA pixel images or VAE latents.
+        output_space: "pixel" or "latent".
+        vae:          Required when output_space="latent".
+
+    Returns:
+        (N, 3, H, W) float32 tensor in [0, 1], composited over a white background
+        for pixel mode.
+    """
+    if output_space == "latent":
+        return vae_decode(vae, images).clamp(0, 1)  # (N, 3, H, W)
+    # RGBA → composite over white background: out = alpha * rgb + (1 - alpha)
+    images = images.clamp(0, 1)
+    rgb = images[:, :3]  # (N, 3, H, W)
+    alpha = images[:, 3:4]  # (N, 1, H, W)
+    return (alpha * rgb + (1 - alpha)).clamp(0, 1)
+
+
+@torch.no_grad()
+def evaluate_all(
+    embedder: nn.Module,
+    renderer: nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+    augment: Augment | None = None,
+) -> tuple[float, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate on every batch and return per-sample MSE losses with all tensors.
+
+    Per-sample loss is always MSE regardless of the training loss function, since
+    it is used for ranking (best/worst) rather than optimisation.
+
+    Args:
+        embedder, renderer: Models in eval mode after this call.
+        dataloader:         Test dataloader.
+        device:             Compute device.
+        augment:            Optional pre-embedder augment (e.g. Pad).
+
+    Returns:
+        (avg_loss, per_sample_losses, all_targets, all_preds)
+          avg_loss:          scalar mean over all samples.
+          per_sample_losses: (N,) CPU tensor.
+          all_targets:       (N, C, H, W) CPU tensor.
+          all_preds:         (N, C, H, W) CPU tensor.
+    """
+    embedder.eval()
+    renderer.eval()
+    all_losses: list[torch.Tensor] = []
+    all_targets: list[torch.Tensor] = []
+    all_preds: list[torch.Tensor] = []
+
+    for stroke_params, target in dataloader:
+        stroke_params = stroke_params.to(device)
+        target = target.to(device)
+        if augment is not None:
+            stroke_params = augment.tensor_forward(stroke_params)
+        pred = renderer(embedder(stroke_params))
+        per_sample = F.mse_loss(pred, target, reduction="none").mean(dim=(1, 2, 3))
+        all_losses.append(per_sample.cpu())
+        all_targets.append(target.cpu())
+        all_preds.append(pred.cpu())
+
+    losses = torch.cat(all_losses)
+    targets = torch.cat(all_targets, dim=0)
+    preds = torch.cat(all_preds, dim=0)
+    return losses.mean().item(), losses, targets, preds
+
+
 def train_epoch(
     embedder: nn.Module,
     renderer: nn.Module,
