@@ -32,10 +32,10 @@ class StrokeRenderer(nn.Module, ABC, Generic[CFG]):
     ) -> torch.Tensor:
         """
         Args:
-            embedding: (B, embedding_dim) — stroke embedding from StrokeEmbedder
+            embedding: (B, num_tokens, embedding_dim) — token sequence from StrokeEmbedder
             cond:      (B, cond_dim) or None — optional conditioning signal
         Returns:
-            (B, image_channels, image_size, image_size) — rendered image in [0, 1]
+            (B, image_channels, image_size, image_size) — rendered image
         """
         raise NotImplementedError
 

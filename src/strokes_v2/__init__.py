@@ -1,10 +1,12 @@
-from . import image_embedders, stroke_embedders
+from . import augments, image_embedders, stroke_embedders
 from .image_embedder import (
     ImageEmbedder,
     build_image_embedder,
     get_image_embedder_class,
     register_image_embedder,
 )
+from .augment import Augment, AugmentConfig, build_augment, register_augment
+from .augments import Pad, PadConfig
 from .stroke import Stroke, get_stroke_class, register
 from .stroke_dataset import StrokeDataset, StrokeDatasetConfig
 from .stroke_embedder import (
@@ -19,6 +21,8 @@ from .stroke_embedders import (
     AttentionEmbedderConfig,
     MLPEmbedder,
     MLPEmbedderConfig,
+    ParamTokenEmbedder,
+    ParamTokenEmbedderConfig,
 )
 from .stroke_params import (Color, ColorGen, Length, LengthGen, Position,
                             PositionGen, Special, SpecialGen, StrokeParameter,
@@ -27,6 +31,12 @@ from .strokes import Circle
 from .utils import drawsvg_to_pil, load_autoencoder, pil_to_tensor, stroke_to_pil, tensor_to_pil, vae_decode, vae_encode_rgba
 
 __all__ = [
+    "Augment",
+    "AugmentConfig",
+    "build_augment",
+    "register_augment",
+    "Pad",
+    "PadConfig",
     "Stroke",
     "StrokeDataset",
     "StrokeDatasetConfig",
@@ -48,6 +58,8 @@ __all__ = [
     "AttentionEmbedderConfig",
     "MLPEmbedder",
     "MLPEmbedderConfig",
+    "ParamTokenEmbedder",
+    "ParamTokenEmbedderConfig",
     "get_stroke_class",
     "get_stroke_embedder_class",
     "build_stroke_embedder",

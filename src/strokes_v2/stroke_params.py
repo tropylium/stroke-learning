@@ -273,3 +273,31 @@ _DEFAULT_GENS: dict[type[StrokeParameter], StrokeParameterGen] = {
     Angle: AngleGen(),
     Special: SpecialGen(),
 }
+
+
+def list_to_tensor(stroke_params: list[list[StrokeParameter]]) -> torch.Tensor:
+    """
+    Convert a batch of lists of stroke parameters to their tensor representation.
+    """
+    return torch.stack(
+        [torch.stack([p.to_tensor() for p in params]) for params in stroke_params]
+    )
+
+
+def tensor_to_list(stroke_params: torch.Tensor) -> list[list[StrokeParameter]]:
+    """
+    Convert a batch of stroke parameters in its tensor representation to a list of stroke parameters.
+    """
+    bs = stroke_params.shape[0]
+
+    result = []
+    for i in range(bs):
+        tensor_params = stroke_params[i]
+        type_labels = tensor_params[:, 0].long().tolist()
+
+        param_result = []
+        for j, type_label in enumerate(type_labels):
+            param = tensor_params[j]
+            param_result.append(PARAM_TYPE_BY_LABEL[type_label].from_tensor_row(param))
+        result.append(param_result)
+    return result

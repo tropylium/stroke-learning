@@ -11,11 +11,18 @@ from pydantic import BaseModel, model_validator
 from torch.utils.data import DataLoader, Subset
 
 import wandb
-from src.stroke_rendering_v2.setup import (evaluate, get_loss_fn,
-                                           load_checkpoint, save_checkpoint,
-                                           setup_dataset, setup_models,
-                                           train_epoch)
-from src.strokes_v2 import load_autoencoder, strokes as _register_strokes  # noqa: F401
+from src.stroke_rendering_v2.setup import (
+    evaluate,
+    get_loss_fn,
+    load_checkpoint,
+    save_checkpoint,
+    setup_augment,
+    setup_dataset,
+    setup_models,
+    train_epoch,
+)
+from src.strokes_v2 import load_autoencoder
+from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
 
 class TrainingConfig(BaseModel):
@@ -28,6 +35,7 @@ class TrainingConfig(BaseModel):
     test_size: int
     loss: str = "mse"
     scheduler: Literal["constant", "cosine"] = "constant"
+    weight_decay: float = 1e-3
 
 
 class WandbConfig(BaseModel):
@@ -37,6 +45,7 @@ class WandbConfig(BaseModel):
     project: str
     entity: str | None = None
     name: str | None = None
+    notes: str | None = None
     tags: list[str] = []
     log_interval: int = 1
     test_interval: int = 20
@@ -148,6 +157,7 @@ def main(hydra_cfg: DictConfig) -> None:
         cfg.stroke_embedder, cfg.stroke_renderer, full_dataset, logger,
         output_space=cfg.output_space,
     )
+    augment = setup_augment(embedder, logger)
     embedder = embedder.to(device)
     renderer = renderer.to(device)
 
@@ -158,9 +168,10 @@ def main(hydra_cfg: DictConfig) -> None:
         vae = load_autoencoder(cfg.vae_model_id).to(device)
         logger.info("VAE loaded.")
 
-    optimizer = torch.optim.Adam(
+    optimizer = torch.optim.AdamW(
         list(embedder.parameters()) + list(renderer.parameters()),
         lr=cfg.training.learning_rate,
+        weight_decay=cfg.training.weight_decay,
     )
     if cfg.training.scheduler == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -183,7 +194,8 @@ def main(hydra_cfg: DictConfig) -> None:
         wandb.init(
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
-            name=cfg.wandb.name or cfg.name or None,
+            name=cfg.wandb.name or cfg.name,
+            notes=cfg.wandb.notes,
             tags=cfg.wandb.tags,
             config=cfg.model_dump(),
         )
@@ -203,11 +215,15 @@ def main(hydra_cfg: DictConfig) -> None:
     for epoch in range(cfg.training.epochs + 1):
         if epoch % cfg.wandb.test_interval == 0:
             test_loss, vis_grid = evaluate(
-                embedder, renderer, test_loader, device,
+                embedder,
+                renderer,
+                test_loader,
+                device,
                 vis_batch_size=cfg.wandb.vis_batch_size,
                 loss_fn=loss_fn,
                 output_space=cfg.output_space,
                 vae=vae,
+                augment=augment,
             )
             log = {"test_loss": test_loss}
             if vis_grid is not None:
@@ -219,9 +235,14 @@ def main(hydra_cfg: DictConfig) -> None:
         if epoch >= cfg.training.epochs:
             break
         train_loss = train_epoch(
-            embedder, renderer, train_loader, optimizer, device,
+            embedder,
+            renderer,
+            train_loader,
+            optimizer,
+            device,
             loss_fn=loss_fn,
             output_space=cfg.output_space,
+            augment=augment,
         )
         if scheduler is not None:
             scheduler.step()
@@ -238,9 +259,13 @@ def main(hydra_cfg: DictConfig) -> None:
 
     # Final evaluation and save
     final_test_loss = evaluate(
-        embedder, renderer, test_loader, device,
+        embedder,
+        renderer,
+        test_loader,
+        device,
         loss_fn=loss_fn,
         output_space=cfg.output_space,
+        augment=augment,
     )
     wandb.log({"final_test_loss": final_test_loss}, step=cfg.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")

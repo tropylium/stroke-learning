@@ -124,6 +124,35 @@ class Stroke(ABC):
         """Return (num_params, 4) float tensor."""
         return torch.stack([p.to_tensor() for p in self._params.values()])
 
+    def to_param_list(self) -> list[StrokeParameter]:
+        """Return the stroke's parameters as an ordered list.
+
+        The list contains exactly num_params entries in field-declaration order,
+        with no Null padding. Suitable for passing directly to Augment.forward().
+        """
+        return list(self._params.values())
+
+    @classmethod
+    def from_param_list(cls, params: list[StrokeParameter]) -> "Stroke":
+        """Reconstruct a stroke from an ordered list of StrokeParameter instances.
+
+        Positionally maps params[i] to the i-th declared field. If the list is
+        longer than the number of fields (e.g. it was padded), trailing entries
+        are ignored. Raises ValueError if the list is shorter than the number of
+        declared fields.
+        """
+        n_fields = len(cls._field_annotations)
+        if len(params) < n_fields:
+            raise ValueError(
+                f"{cls.__name__}.from_param_list() expects at least "
+                f"{n_fields} parameters, got {len(params)}."
+            )
+        kwargs = {
+            name: params[i]
+            for i, name in enumerate(cls._field_annotations)
+        }
+        return cls(**kwargs)
+
     @classmethod
     def batch_to_tensor(cls, strokes: list["Stroke"]) -> torch.Tensor:
         return torch.stack([stroke.to_tensor() for stroke in strokes])

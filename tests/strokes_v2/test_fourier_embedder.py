@@ -96,14 +96,14 @@ def test_embedding_dim_with_proj():
 def test_output_shape_no_proj():
     emb = make_embedder(num_freqs=3)
     out = emb(params(Position(0.1, 0.2)))
-    # 4F*2 + 6F*2 + 2F*2 = 24F, F=3 → 72
-    assert out.shape == (1, 24 * 3)
+    # 4F*2 + 6F*2 + 2F*2 = 24F, F=3 → 72; output is (B, 1, dim) after tokenisation
+    assert out.shape == (1, 1, 24 * 3)
 
 
 def test_output_shape_with_proj():
     emb = make_embedder(proj_dim=32)
     out = emb(params(Position(0.1, 0.2)))
-    assert out.shape == (1, 32)
+    assert out.shape == (1, 1, 32)
 
 
 # ---------------------------------------------------------------------------
@@ -305,4 +305,4 @@ def test_different_num_freqs_differ():
     t = params(Position(0.3, 0.7))
     out2 = emb2(t)
     out4 = emb4(t)
-    assert out2.shape[1] * 2 == out4.shape[1]
+    assert out2.shape[2] * 2 == out4.shape[2]

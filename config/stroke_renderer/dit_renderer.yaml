@@ -1,0 +1,25 @@
+type: dit_renderer
+
+# Transformer width. Default matches DiT-S (head_dim = hidden_size // num_heads = 384 // 6 = 64).
+hidden_size: 384
+
+# Number of DiT blocks. DiT-S uses 12; half is ample for simple stroke rendering.
+num_layers: 6
+
+# Attention heads. Must divide hidden_size evenly (head_dim = 64 at defaults).
+num_heads: 6
+
+# Spatial patch size. image_size must be divisible by this.
+# 32x32 latent / 4 = 8x8 = 64 patches.
+patch_size: 4
+
+# Number of tokens allocated for the stroke embedding (ablation default: 1).
+num_stroke_tokens: 1
+
+# Positional embedding for image tokens.
+#   "learned" — trained nn.Parameter; works well for small fixed-size grids.
+#   "sincos"  — fixed 2D sinusoidal encoding (no gradient).
+pos_embed_type: sincos
+
+# Dropout rate applied to attention weights and residual paths (0.0 = disabled).
+dropout: 0.1

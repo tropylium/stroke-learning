@@ -158,8 +158,10 @@ class NaiveCNN(StrokeRenderer[NaiveCNNConfig]):
 
             self.conv_blocks.append(ConvBlock(in_ch, mid_ch, out_ch))
 
-    def forward(self, x):
-        # Linear layers with UpScale
+    def forward(self, embedding: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
+        # embedding: (B, 1, embedding_dim) — squeeze token dim for linear layers
+        x = embedding.squeeze(1)
+
         for upscale in self.upscale_layers:
             x = upscale(x)
 

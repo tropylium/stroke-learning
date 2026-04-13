@@ -1,0 +1,13 @@
+type: param_token
+
+# Total tokens per stroke = padded sequence length.
+# Must match the Pad augmentation's max_length for the target stroke type.
+# e.g. for a stroke with up to 10 params, set max_tokens: 10
+max_tokens: 5
+
+# Fourier frequency bands per scalar (same semantics as fourier.yaml).
+num_freqs: 4
+
+# Per-token output dimension. Must equal the renderer's hidden_size
+# (e.g. 384 for the default DiTRenderer).
+proj_dim: 384

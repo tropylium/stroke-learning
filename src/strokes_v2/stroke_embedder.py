@@ -27,12 +27,19 @@ class StrokeEmbedder(nn.Module, ABC, Generic[CFG]):
         raise NotImplementedError
 
     @abstractmethod
+    def num_tokens(self) -> int:
+        """
+        The number of tokens each stroke is converted into.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
     def forward(self, stroke_params: torch.Tensor) -> torch.Tensor:
         """
         Args:
             stroke_params: (B, num_stroke_params, 4) — batch of stroke parameter tensors
         Returns:
-            (B, embedding_dim) — one embedding per stroke
+            (B, num_tokens, embedding_dim) — token sequence per stroke
         """
         raise NotImplementedError
 

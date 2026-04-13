@@ -11,6 +11,11 @@ from torch.utils.data import DataLoader
 
 import wandb
 from src.stroke_rendering_v2.model import StrokeRenderer, build_stroke_renderer
+from src.strokes_v2.augment import Augment, build_augment
+from src.strokes_v2.augments import (  # noqa: F401 — ensure Pad is registered
+    Pad,
+    PadConfig,
+)
 from src.strokes_v2.stroke_dataset import (IMAGE_CHANNELS, StrokeDataset,
                                            StrokeDatasetConfig)
 from src.strokes_v2.stroke_embedder import (StrokeEmbedder,
@@ -56,10 +61,14 @@ def setup_models(
 
     Injects dataset-derived fields that the user should not have to specify:
       - stroke_embedder: num_stroke_params  (from stroke class)
-      - stroke_renderer: embedding_dim, image_size, image_channels
+      - stroke_renderer: embedding_dim, image_size, image_channels, num_stroke_tokens
 
     When output_space='latent', the renderer output size is scaled to the VAE
     latent spatial dimensions (image_size // 8) with LATENT_CHANNELS channels.
+
+    Returns:
+        (embedder, renderer, augment) — the augment is delegated to
+        setup_augment(embedder, logger); see that function for details.
     """
     num_stroke_params = dataset.num_params
 
@@ -72,12 +81,23 @@ def setup_models(
 
     embedder = build_stroke_embedder({**stroke_embedder, "num_stroke_params": num_stroke_params})
 
-    renderer = build_stroke_renderer({
-        **stroke_renderer,
-        "embedding_dim": embedder.embedding_dim(),
-        "image_size": renderer_image_size,
-        "image_channels": renderer_image_channels,
-    })
+    if embedder.num_tokens() > 1 and stroke_renderer.get("type") != "dit_renderer":
+        raise ValueError(
+            f"Stroke embedder '{stroke_embedder.get('type')}' produces "
+            f"{embedder.num_tokens()} tokens, but renderer "
+            f"'{stroke_renderer.get('type')}' only supports single-token embeddings. "
+            f"Only 'dit_renderer' supports multi-token stroke embeddings."
+        )
+
+    renderer = build_stroke_renderer(
+        {
+            **stroke_renderer,
+            "embedding_dim": embedder.embedding_dim(),
+            "image_size": renderer_image_size,
+            "image_channels": renderer_image_channels,
+            "num_stroke_tokens": embedder.num_tokens(),
+        }
+    )
 
     embedder_params = sum(p.numel() for p in embedder.parameters())
     renderer_params = sum(p.numel() for p in renderer.parameters())
@@ -87,6 +107,28 @@ def setup_models(
         f"Total: {embedder_params + renderer_params:,} params"
     )
     return embedder, renderer
+
+
+def setup_augment(
+    embedder: StrokeEmbedder,
+    logger: logging.Logger,
+) -> Augment | None:
+    """Build the input augment required by the given embedder, or None.
+
+    For multi-token embedders, stroke parameter tensors must be padded to
+    num_tokens length before being passed to the embedder.  A Pad augment
+    configured for that length is returned automatically.
+
+    For single-token embedders no augment is needed; returns None.
+    """
+    if embedder.num_tokens() == 1:
+        return None
+    augment = build_augment({"type": "pad", "max_length": embedder.num_tokens()})
+    logger.info(
+        f"Pad augment enabled: stroke params will be padded to "
+        f"{embedder.num_tokens()} tokens per sample."
+    )
+    return augment
 
 
 def mse_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -147,14 +189,16 @@ def train_epoch(
     device: torch.device,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
     output_space: str = "pixel",
+    augment: Augment | None = None,
 ) -> float:
     embedder.train()
     renderer.train()
     total_loss = 0.0
     for stroke_params, target in dataloader:
         stroke_params = stroke_params.to(device)
-        # In latent mode, batch[2] is the pre-encoded VAE latent; batch[1] (image) is unused.
         target = target.to(device)
+        if augment is not None:
+            stroke_params = augment.tensor_forward(stroke_params)
         optimizer.zero_grad()
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
@@ -175,6 +219,7 @@ def evaluate(
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = mse_loss,
     output_space: str = "pixel",
     vae: Any = None,
+    augment: Augment | None = None,
 ) -> tuple[float, "wandb.Image | None"]:
     """Evaluate the model and optionally produce a visualisation grid.
 
@@ -187,6 +232,8 @@ def evaluate(
             are decoded via vae for the visualisation grid.
         vae: Frozen AutoencoderKL required when output_space='latent' and a
             visualisation grid is requested.
+        augment: Optional augment applied to stroke parameter tensors before
+            each forward pass (e.g. Pad for multi-token embedders).
 
     Returns:
         (avg_loss, vis_image) where vis_image is a wandb.Image or None.
@@ -199,6 +246,8 @@ def evaluate(
     for stroke_params, target in dataloader:
         stroke_params = stroke_params.to(device)
         target = target.to(device)
+        if augment is not None:
+            stroke_params = augment.tensor_forward(stroke_params)
         embedding = embedder(stroke_params)
         pred = renderer(embedding)
         total_loss += loss_fn(pred, target).item()
