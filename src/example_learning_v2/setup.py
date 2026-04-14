@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.utils as vutils
 import yaml
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
 import wandb
 # Importing from src.example_learning_v2 runs its __init__, which imports
@@ -42,33 +42,64 @@ def setup_datasets(
     logger: logging.Logger,
     device: torch.device,
 ) -> tuple[ExampleLearningV2Dataset, DataLoader, DataLoader]:
-    """Load stroke datasets and build train/test DataLoaders."""
+    """Load stroke datasets and build separate train/test DataLoaders.
+
+    The underlying stroke pool for each dataset is partitioned by
+    cfg.training.stroke_train_fraction: the first fraction is used for
+    training, the remainder exclusively for test evaluation.  This prevents
+    the renderer from memorising test strokes seen during training.
+    """
     stroke_datasets = [
         StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
         for d in cfg.stroke_dataset_dirs
     ]
 
-    total_len = cfg.training.train_size + cfg.training.test_size
-    dataset_cfg = ExampleLearningV2DatasetConfig(
+    frac = cfg.training.stroke_train_fraction
+    train_ranges = [(0, int(len(ds) * frac)) for ds in stroke_datasets]
+    test_ranges  = [(int(len(ds) * frac), len(ds)) for ds in stroke_datasets]
+
+    for i, ds in enumerate(stroke_datasets):
+        n_train = train_ranges[i][1]
+        n_test  = len(ds) - n_train
+        logger.info(
+            f"  stroke_datasets[{i}] ({ds.config.stroke_name}): "
+            f"{n_train} train strokes / {n_test} test strokes "
+            f"(of {len(ds)} total, fraction={frac})"
+        )
+
+    common = dict(
         stroke_datasets=stroke_datasets,
         num_examples=cfg.num_examples,
         num_query=cfg.num_query,
         max_num_params=cfg.max_num_params,
-        length=total_len,
-        seed=cfg.dataset_seed,
+        augments=cfg.augments,
     )
-    dataset = ExampleLearningV2Dataset(dataset_cfg, logger=logger)
+    train_dataset = ExampleLearningV2Dataset(
+        ExampleLearningV2DatasetConfig(
+            **common,
+            length=cfg.training.train_size,
+            seed=cfg.dataset_seed,
+            stroke_ranges=train_ranges,
+        ),
+        logger=logger,
+    )
+    test_dataset = ExampleLearningV2Dataset(
+        ExampleLearningV2DatasetConfig(
+            **common,
+            length=cfg.training.test_size,
+            seed=cfg.dataset_seed + 1,   # distinct seed so test items differ from train
+            stroke_ranges=test_ranges,
+        ),
+        logger=logger,
+    )
 
     train_loader = DataLoader(
-        Subset(dataset, range(cfg.training.train_size)),
-        batch_size=cfg.training.batch_size,
-        shuffle=True,
+        train_dataset, batch_size=cfg.training.batch_size, shuffle=True,
     )
     test_loader = DataLoader(
-        Subset(dataset, range(cfg.training.train_size, total_len)),
-        batch_size=cfg.training.batch_size,
+        test_dataset, batch_size=cfg.training.batch_size,
     )
-    return dataset, train_loader, test_loader
+    return train_dataset, train_loader, test_loader
 
 
 def setup_unseen_loader(
@@ -95,6 +126,7 @@ def setup_unseen_loader(
         max_num_params=cfg.max_num_params,
         length=cfg.training.test_size,
         seed=cfg.dataset_seed,
+        augments=cfg.augments,
     )
     unseen_dataset = ExampleLearningV2Dataset(dataset_cfg, logger=logger)
     return DataLoader(unseen_dataset, batch_size=cfg.training.batch_size)
@@ -261,21 +293,22 @@ def _forward(
     B, E = example_latents.shape[:2]
     Q = query_params.shape[1]
 
-    if zero_cond:
-        cond_dim = example_learner.config.cond_dim
-        cond = torch.zeros(B, cond_dim, device=query_params.device, dtype=query_params.dtype)
-    else:
-        # Embed example images: (B*E, C, H, W) → (B*E, I, D) → (B, E, I, D)
-        img_tokens = image_embedder(example_latents.flatten(0, 1)).unflatten(0, (B, E))
-
-        # Embed example stroke params: (B*E, P, 4) → (B*E, T, D) → (B, E, T, D)
-        ex_tokens = stroke_embedder(example_params.flatten(0, 1)).unflatten(0, (B, E))
-
-        # Aggregate into conditioning vector: (B, cond_dim)
-        cond = example_learner(img_tokens, ex_tokens)
-
     # Embed query stroke params: (B*Q, P, 4) → (B*Q, T, D)
     q_tokens = stroke_embedder(query_params.flatten(0, 1))
+
+    if zero_cond:
+        # Pass cond=None so the renderer uses its internal zero-conditioning path,
+        # bypassing cond_proj entirely. This matches cond=None inference exactly.
+        return renderer(q_tokens, cond=None)
+
+    # Embed example images: (B*E, C, H, W) → (B*E, I, D) → (B, E, I, D)
+    img_tokens = image_embedder(example_latents.flatten(0, 1)).unflatten(0, (B, E))
+
+    # Embed example stroke params: (B*E, P, 4) → (B*E, T, D) → (B, E, T, D)
+    ex_tokens = stroke_embedder(example_params.flatten(0, 1)).unflatten(0, (B, E))
+
+    # Aggregate into conditioning vector: (B, cond_dim)
+    cond = example_learner(img_tokens, ex_tokens)
 
     # Expand cond to match flattened queries: (B*Q, cond_dim)
     cond_expanded = cond.unsqueeze(1).expand(-1, Q, -1).flatten(0, 1)

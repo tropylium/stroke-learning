@@ -31,7 +31,16 @@ num_query: 1
 
 # Maximum stroke parameter count across all loaded stroke types (padding target).
 # Must equal the pretrained stroke embedder's num_stroke_params.
-max_num_params: 3
+max_num_params: 4
+
+# Augmentation pipeline applied to stroke param tensors.  Augments are applied
+# in the listed order.  Pad must come before Permute (Permute requires fixed
+# length).  Permute with 'length' generates a random permutation fixed per item.
+augments:
+  - type: pad
+    max_length: 4   # keep in sync with max_num_params
+  - type: permute
+    length: 4
 
 # Seed for the dataset RNG.
 dataset_seed: 42
@@ -61,6 +70,10 @@ training:
 
   train_size: 9000
   test_size: 1000
+
+  # First stroke_train_fraction of each stroke dataset is used for training;
+  # the rest is strictly reserved for test evaluation.
+  stroke_train_fraction: 0.9
 
   # Per-module learning rates. Initialise all equal; tune independently as needed.
   lr_stroke_embedder: 1.0e-3

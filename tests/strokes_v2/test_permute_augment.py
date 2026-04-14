@@ -18,12 +18,16 @@ def make_permute(permutation: list[int]) -> Permute:
     return Permute(PermuteConfig(permutation=permutation))
 
 
+def make_random_permute(length: int, seed: int) -> Permute:
+    return Permute(PermuteConfig(length=length), rng=torch.Generator().manual_seed(seed))
+
+
 def plist(*params) -> list:
     return list(params)
 
 
 # ---------------------------------------------------------------------------
-# PermuteConfig validation
+# PermuteConfig validation — explicit permutation
 # ---------------------------------------------------------------------------
 
 def test_config_valid_permutation():
@@ -49,6 +53,36 @@ def test_config_rejects_out_of_range():
 def test_config_rejects_missing_index():
     with pytest.raises(Exception):
         PermuteConfig(permutation=[0, 2, 3])
+
+
+# ---------------------------------------------------------------------------
+# PermuteConfig validation — length-based
+# ---------------------------------------------------------------------------
+
+def test_config_valid_length():
+    cfg = PermuteConfig(length=4)
+    assert cfg.length == 4
+    assert cfg.permutation is None
+
+
+def test_config_rejects_zero_length():
+    with pytest.raises(Exception):
+        PermuteConfig(length=0)
+
+
+def test_config_rejects_negative_length():
+    with pytest.raises(Exception):
+        PermuteConfig(length=-1)
+
+
+def test_config_rejects_both_set():
+    with pytest.raises(Exception):
+        PermuteConfig(permutation=[0, 1], length=2)
+
+
+def test_config_rejects_neither_set():
+    with pytest.raises(Exception):
+        PermuteConfig()
 
 
 # ---------------------------------------------------------------------------
@@ -189,69 +223,73 @@ def test_tensor_forward_matches_list_forward():
 # Registry / build_augment
 # ---------------------------------------------------------------------------
 
-def test_build_augment_permute():
+def test_build_augment_permute_explicit():
     aug = build_augment({"type": "permute", "permutation": [1, 2, 0]})
     assert isinstance(aug, Permute)
     assert aug.config.permutation == [1, 2, 0]
 
 
+def test_build_augment_permute_length():
+    rng = torch.Generator().manual_seed(0)
+    aug = build_augment({"type": "permute", "length": 4}, rng=rng)
+    assert isinstance(aug, Permute)
+    assert len(aug._perm) == 4
+    assert sorted(aug._perm) == list(range(4))
+
+
 # ---------------------------------------------------------------------------
-# Permute.random()
+# Length-based (random) construction
 # ---------------------------------------------------------------------------
 
-def test_random_returns_permute_instance():
-    rng = torch.Generator().manual_seed(0)
-    p = Permute.random(4, rng)
+def test_length_based_returns_permute_instance():
+    p = make_random_permute(4, seed=0)
     assert isinstance(p, Permute)
 
 
-def test_random_permutation_has_correct_length():
-    rng = torch.Generator().manual_seed(42)
-    p = Permute.random(5, rng)
-    assert len(p.config.permutation) == 5
+def test_length_based_has_correct_length():
+    p = make_random_permute(5, seed=42)
+    assert len(p._perm) == 5
 
 
-def test_random_permutation_is_valid():
-    rng = torch.Generator().manual_seed(7)
-    p = Permute.random(6, rng)
-    assert sorted(p.config.permutation) == list(range(6))
+def test_length_based_permutation_is_valid():
+    p = make_random_permute(6, seed=7)
+    assert sorted(p._perm) == list(range(6))
 
 
-def test_random_is_reproducible_with_same_seed():
-    p1 = Permute.random(4, torch.Generator().manual_seed(99))
-    p2 = Permute.random(4, torch.Generator().manual_seed(99))
-    assert p1.config.permutation == p2.config.permutation
+def test_length_based_reproducible_with_same_seed():
+    p1 = make_random_permute(4, seed=99)
+    p2 = make_random_permute(4, seed=99)
+    assert p1._perm == p2._perm
 
 
-def test_random_different_seeds_give_different_permutations():
-    # With high probability two different seeds produce different permutations
-    # (for length >= 2 the chance of collision is at most 1/2! = 0.5, and
-    # for length 8 it is 1/8! ≈ 0.00025).
-    p1 = Permute.random(8, torch.Generator().manual_seed(0))
-    p2 = Permute.random(8, torch.Generator().manual_seed(1))
-    assert p1.config.permutation != p2.config.permutation
+def test_length_based_different_seeds_differ():
+    p1 = make_random_permute(8, seed=0)
+    p2 = make_random_permute(8, seed=1)
+    assert p1._perm != p2._perm
 
 
-def test_random_roundtrip():
-    rng = torch.Generator().manual_seed(123)
-    p = Permute.random(4, rng)
+def test_length_based_raises_without_rng():
+    with pytest.raises(ValueError, match="rng must be provided"):
+        Permute(PermuteConfig(length=4))
+
+
+def test_length_based_roundtrip():
+    p = make_random_permute(4, seed=123)
     inp = plist(Position(0.1, 0.9), Color(0.2, 0.4, 0.6), Length(0.75), Angle(0.5))
     recovered = p.inverse(p.forward(inp))
     for orig, rec in zip(inp, recovered):
         assert torch.allclose(orig.to_tensor(), rec.to_tensor())
 
 
-def test_random_tensor_roundtrip():
-    rng = torch.Generator().manual_seed(55)
-    p = Permute.random(4, rng)
+def test_length_based_tensor_roundtrip():
+    p = make_random_permute(4, seed=55)
     inp = torch.rand(3, 4, 4)
     assert torch.allclose(p.tensor_inverse(p.tensor_forward(inp)), inp)
 
 
-def test_random_advances_rng_state():
-    """Each call to random() consumes RNG state, producing different results."""
+def test_length_based_advances_rng_state():
+    """Sequential calls on the same generator produce different permutations."""
     rng = torch.Generator().manual_seed(0)
-    p1 = Permute.random(4, rng)
-    p2 = Permute.random(4, rng)
-    # Same generator, called twice — permutations should differ (with overwhelming probability)
-    assert p1.config.permutation != p2.config.permutation
+    p1 = Permute(PermuteConfig(length=4), rng=rng)
+    p2 = Permute(PermuteConfig(length=4), rng=rng)
+    assert p1._perm != p2._perm

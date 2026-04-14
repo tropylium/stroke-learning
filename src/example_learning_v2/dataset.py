@@ -6,7 +6,9 @@ Each data point consists of:
   - num_query query latents
   - the query stroke params as the prediction targets
 
-All stroke param tensors are padded with Null rows to max_num_params.
+Stroke param tensors are transformed by the configured augment pipeline before
+being returned.  A typical pipeline is [Pad, Permute] — Pad first brings all
+params to max_num_params length, then Permute reorders the slots.
 The dataset always operates on pre-computed VAE latents (requires latents.npz).
 """
 
@@ -16,7 +18,8 @@ import torch
 from pydantic import BaseModel, model_validator
 from torch.utils.data import Dataset
 
-from src.strokes_v2.augments.pad import Pad, PadConfig
+import src.strokes_v2.augments  # noqa: F401 — registers all augments (Pad, Permute, …)
+from src.strokes_v2.augment import build_augment
 from src.strokes_v2.stroke_dataset import StrokeDataset
 
 
@@ -30,12 +33,37 @@ class ExampleLearningV2DatasetConfig(BaseModel):
     length: int
     seed: int
 
+    # Augmentation pipeline applied to stroke param tensors in order.
+    # Each entry is a plain dict matching a registered AugmentConfig
+    # (e.g. {"type": "pad", "max_length": 4} or {"type": "permute", "length": 4}).
+    # Augments that require per-item randomness (e.g. Permute with length set)
+    # are automatically built once per dataset item using a deterministic seed.
+    augments: list[dict] = []
+
+    # Per-dataset stroke index ranges: stroke_ranges[i] = (start, end) restricts
+    # which underlying stroke indices dataset i may sample from.  Use this to
+    # wall off train and test stroke pools so the renderer cannot memorise test
+    # strokes by seeing them during training.  None means use the full dataset.
+    stroke_ranges: list[tuple[int, int]] | None = None
+
     @model_validator(mode="after")
     def _validate(self):
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
         if self.num_query < 1:
             raise ValueError(f"num_query must be >= 1, got {self.num_query}")
+        if self.stroke_ranges is not None:
+            if len(self.stroke_ranges) != len(self.stroke_datasets):
+                raise ValueError(
+                    f"stroke_ranges length ({len(self.stroke_ranges)}) must match "
+                    f"stroke_datasets length ({len(self.stroke_datasets)})."
+                )
+            for i, (start, end) in enumerate(self.stroke_ranges):
+                if start < 0 or end <= start:
+                    raise ValueError(
+                        f"stroke_ranges[{i}] = ({start}, {end}) is invalid; "
+                        f"require 0 <= start < end."
+                    )
         return self
 
 
@@ -44,17 +72,20 @@ class ExampleLearningV2Dataset(Dataset):
 
     Wraps one or more v2 StrokeDatasets (all loaded with latents).  Each data
     point randomly picks one stroke dataset, then samples num_examples + num_query
-    indices from it.  Stroke param tensors are padded with Null rows to a common
-    max_num_params length so that all items in a DataLoader batch collate cleanly.
+    indices from it.  Stroke param tensors are then passed through the configured
+    augment pipeline so that all items in a DataLoader batch collate cleanly.
 
     Returns:
         stroke_idx:      int — index into config.stroke_datasets
         example_latents: (num_examples, C, H, W)  — VAE latents for example images
-        example_params:  (num_examples, max_num_params, 4)
+        example_params:  (num_examples, max_num_params, 4)  after augments
         query_latents:   (num_query, C, H, W)     — VAE latents for query images
-        query_params:    (num_query, max_num_params, 4)
+        query_params:    (num_query, max_num_params, 4)  after augments
 
     RNG is seeded per (index, epoch) for full reproducibility.
+    Per-item augments (e.g. Permute with random length) are precomputed once at
+    init time using a deterministic index-based seed, so they are fixed across
+    epochs.
     """
 
     def __init__(
@@ -85,19 +116,40 @@ class ExampleLearningV2Dataset(Dataset):
                     f"max_num_params={config.max_num_params}."
                 )
 
-        self.pad = Pad(PadConfig(max_length=config.max_num_params))
-
         self.effective_seed = (
             config.seed
             if seed_hash is None
             else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
         )
 
+        # Build the augment pipeline.
+        # Each augment is precomputed once per item index using a deterministic
+        # seed so permutations are fixed across epochs.  Augments that don't
+        # consume the RNG (e.g. Pad) simply ignore it, producing identical
+        # instances across items — this is functionally correct and the small
+        # memory overhead is negligible.
+        # Seed formula uses a large prime offset per augment slot to keep
+        # per-item augment seeds distinct from the main __getitem__ RNG.
+        self._augments = [
+            [
+                build_augment(
+                    aug_cfg,
+                    rng=torch.Generator(device="cpu").manual_seed(
+                        (self.effective_seed + (aug_idx + 1) * 1_000_003 + i) & 0xFFFFFFFF
+                    ),
+                )
+                for aug_idx, aug_cfg in enumerate(config.augments)
+            ]
+            for i in range(config.length)
+        ]
+
+        aug_names = [a["type"] for a in config.augments]
         logger.info(
             f"ExampleLearningV2Dataset ready: {config.length} data points, "
             f"{config.num_examples} examples + {config.num_query} queries per point, "
             f"max_num_params={config.max_num_params}, "
-            f"{len(config.stroke_datasets)} stroke type(s)"
+            f"{len(config.stroke_datasets)} stroke type(s), "
+            f"augments={aug_names}"
         )
 
     def update_epoch(self, epoch: int) -> None:
@@ -126,14 +178,19 @@ class ExampleLearningV2Dataset(Dataset):
         ds = self.config.stroke_datasets[stroke_idx]
 
         n = self.config.num_examples + self.config.num_query
-        indices = torch.randint(len(ds), (n,), generator=rng)
+        if self.config.stroke_ranges is not None:
+            start, end = self.config.stroke_ranges[stroke_idx]
+            indices = torch.randint(end - start, (n,), generator=rng) + start
+        else:
+            indices = torch.randint(len(ds), (n,), generator=rng)
 
         # Gather latents: (n, C, H, W)
         latents = ds.latent_tensors[indices]
 
-        # Gather params: (n, num_params, 4) → pad → (n, max_num_params, 4)
-        params = ds.stroke_param_tensors[indices]          # (n, num_params, 4)
-        params = self.pad.tensor_forward(params)           # (n, max_num_params, 4)
+        # Gather params: (n, num_params, 4) then apply augment pipeline
+        params = ds.stroke_param_tensors[indices]   # (n, num_params, 4)
+        for aug in self._augments[index]:
+            params = aug.tensor_forward(params)
 
         ne = self.config.num_examples
         return (

@@ -10,22 +10,40 @@ from ..stroke_params import StrokeParameter
 class PermuteConfig(AugmentConfig):
     """Configuration for the Permute augment.
 
-    Args:
-        permutation: A fixed permutation of indices 0..N-1.  Every integer in
-            range(len(permutation)) must appear exactly once.  The inverse is
-            derived automatically at construction time.
+    Exactly one of `permutation` or `length` must be provided:
+
+    permutation: list[int]
+        Explicit permutation of indices 0..N-1.  Every integer in
+        range(len(permutation)) must appear exactly once.  The augment
+        is fully reproducible from config alone.
+
+    length: int
+        Number of slots to permute.  The permutation is generated randomly
+        at construction time using the torch.Generator passed to __init__.
+        The realised permutation is NOT stored back in the config, so
+        reproducing it requires the same RNG state.
     """
     type: Literal["permute"] = "permute"
-    permutation: list[int]
+    permutation: list[int] | None = None
+    length: int | None = None
 
     @model_validator(mode="after")
     def _validate(self):
-        n = len(self.permutation)
-        if sorted(self.permutation) != list(range(n)):
+        has_perm = self.permutation is not None
+        has_len  = self.length is not None
+        if has_perm == has_len:
             raise ValueError(
-                f"permutation must contain each index in range({n}) exactly once, "
-                f"got {self.permutation}."
+                "PermuteConfig: exactly one of 'permutation' or 'length' must be set."
             )
+        if has_perm:
+            n = len(self.permutation)
+            if sorted(self.permutation) != list(range(n)):
+                raise ValueError(
+                    f"permutation must contain each index in range({n}) exactly once, "
+                    f"got {self.permutation}."
+                )
+        if has_len and self.length < 1:
+            raise ValueError(f"length must be >= 1, got {self.length}.")
         return self
 
 
@@ -36,19 +54,33 @@ class Permute(Augment[PermuteConfig]):
     forward(): applies the stored permutation to the param list.
     inverse(): applies the inverse permutation, restoring the original order.
 
-    The permutation is fixed at construction time (stored in config) so it is
-    consistent across every forward/inverse call and fully reproducible from
-    config alone.  All inputs must have exactly len(config.permutation) entries.
+    The permutation is fixed at construction time and consistent across every
+    forward/inverse call.  All inputs must have exactly N entries where N is
+    the permutation length.
 
     Construction:
-        Permute(PermuteConfig(permutation=[2, 0, 1]))   — explicit permutation
-        Permute.random(length=4, rng=rng)               — random permutation
+        Permute(PermuteConfig(permutation=[2, 0, 1]))
+            Explicit permutation — fully reproducible from config alone.
+
+        Permute(PermuteConfig(length=4), rng=rng)
+            Random permutation drawn from rng at construction time.
+            The caller is responsible for seeding rng for reproducibility.
     """
 
-    def __init__(self, config: PermuteConfig):
-        super().__init__(config)
-        n = len(config.permutation)
-        self._perm = config.permutation
+    def __init__(self, config: PermuteConfig, rng: torch.Generator | None = None):
+        super().__init__(config, rng)
+
+        if config.permutation is not None:
+            perm = config.permutation
+        else:
+            if rng is None:
+                raise ValueError(
+                    "Permute: rng must be provided when PermuteConfig.length is set."
+                )
+            perm = torch.randperm(config.length, generator=rng).tolist()
+
+        n = len(perm)
+        self._perm = perm
         # Precompute inverse permutation: inv[perm[i]] = i
         self._inv_perm: list[int] = [0] * n
         for i, p in enumerate(self._perm):
@@ -80,7 +112,7 @@ class Permute(Augment[PermuteConfig]):
         """Vectorised forward: index-select along the token dimension.
 
         Args:
-            stroke_params: (B, N, 4) where N == len(permutation)
+            stroke_params: (B, N, 4) where N == permutation length
         Returns:
             (B, N, 4)
         """
@@ -93,27 +125,13 @@ class Permute(Augment[PermuteConfig]):
         """Vectorised inverse: index-select with the inverse permutation.
 
         Args:
-            stroke_params: (B, N, 4) where N == len(permutation)
+            stroke_params: (B, N, 4) where N == permutation length
         Returns:
             (B, N, 4)
         """
         self._check_tensor_length(stroke_params, "tensor_inverse")
         inv = self._inv_perm_t.to(stroke_params.device)
         return stroke_params[:, inv, :]
-
-    @classmethod
-    def random(cls, length: int, rng: torch.Generator) -> "Permute":
-        """Construct a Permute with a randomly generated permutation.
-
-        Args:
-            length: Number of slots to permute (e.g. max_num_params).
-            rng:    torch.Generator used to sample the permutation.  The caller
-                    is responsible for seeding it to ensure reproducibility.
-        Returns:
-            A Permute instance whose permutation is drawn from rng.
-        """
-        perm = torch.randperm(length, generator=rng).tolist()
-        return cls(PermuteConfig(permutation=perm))
 
     def _check_tensor_length(self, stroke_params: torch.Tensor, name: str) -> None:
         N = stroke_params.shape[1]

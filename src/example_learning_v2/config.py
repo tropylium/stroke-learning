@@ -21,6 +21,11 @@ class TrainingConfig(BaseModel):
     lr_example_learner: float = 1e-4
     lr_renderer: float = 1e-4
 
+    # Fraction of each underlying stroke dataset reserved for training.
+    # The remaining (1 - fraction) is strictly reserved for test evaluation,
+    # preventing the renderer from memorising test strokes during training.
+    stroke_train_fraction: float = 0.9
+
 
 class WandbConfig(BaseModel):
     model_config = {"extra": "ignore"}
@@ -65,8 +70,15 @@ class ExampleLearningV2Config(BaseModel):
     num_query: int
 
     # Maximum number of stroke parameters across all loaded stroke types.
-    # All param tensors in the dataset are padded to this length.
+    # All param tensors in the dataset are transformed by the augment pipeline.
     max_num_params: int
+
+    # Augmentation pipeline applied to stroke param tensors in the dataset.
+    # Each entry is a plain augment config dict, e.g.:
+    #   {type: pad, max_length: 4}
+    #   {type: permute, length: 4}   ← random permutation fixed per item
+    # Augments are applied in the listed order.
+    augments: list[dict] = []
 
     # Seed for the ExampleLearningV2Dataset RNG.
     dataset_seed: int = 42
