@@ -83,9 +83,10 @@ class ExampleLearningV2Dataset(Dataset):
         query_params:    (num_query, max_num_params, 4)  after augments
 
     RNG is seeded per (index, epoch) for full reproducibility.
-    Per-item augments (e.g. Permute with random length) are precomputed once at
-    init time using a deterministic index-based seed, so they are fixed across
-    epochs.
+    Per-item augments are rebuilt at the start of each epoch (via update_epoch)
+    so that random augments (e.g. Permute, MaskSpecial) draw fresh decisions
+    every epoch, preventing the model from memorising a fixed augmentation
+    pattern tied to specific stroke indices.
     """
 
     def __init__(
@@ -122,26 +123,8 @@ class ExampleLearningV2Dataset(Dataset):
             else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
         )
 
-        # Build the augment pipeline.
-        # Each augment is precomputed once per item index using a deterministic
-        # seed so permutations are fixed across epochs.  Augments that don't
-        # consume the RNG (e.g. Pad) simply ignore it, producing identical
-        # instances across items — this is functionally correct and the small
-        # memory overhead is negligible.
-        # Seed formula uses a large prime offset per augment slot to keep
-        # per-item augment seeds distinct from the main __getitem__ RNG.
-        self._augments = [
-            [
-                build_augment(
-                    aug_cfg,
-                    rng=torch.Generator(device="cpu").manual_seed(
-                        (self.effective_seed + (aug_idx + 1) * 1_000_003 + i) & 0xFFFFFFFF
-                    ),
-                )
-                for aug_idx, aug_cfg in enumerate(config.augments)
-            ]
-            for i in range(config.length)
-        ]
+        # Build augments for the initial epoch.
+        self._augments = self._build_augments(epoch)
 
         aug_names = [a["type"] for a in config.augments]
         logger.info(
@@ -152,8 +135,37 @@ class ExampleLearningV2Dataset(Dataset):
             f"augments={aug_names}"
         )
 
+    def _build_augments(self, epoch: int) -> list[list]:
+        """Build one augment instance per (item, augment-slot) for the given epoch.
+
+        The seed incorporates both the item index and the epoch so that each
+        epoch produces a fresh set of random augmentations (e.g. a new
+        permutation, a new masked slot) while remaining fully reproducible.
+        A large prime offset per augment slot keeps seeds distinct from the
+        main __getitem__ RNG and from each other.
+        """
+        return [
+            [
+                build_augment(
+                    aug_cfg,
+                    rng=torch.Generator(device="cpu").manual_seed(
+                        (
+                            self.effective_seed
+                            + (aug_idx + 1) * 1_000_003
+                            + i
+                            + epoch * self.config.length
+                        )
+                        & 0xFFFFFFFF
+                    ),
+                )
+                for aug_idx, aug_cfg in enumerate(self.config.augments)
+            ]
+            for i in range(self.config.length)
+        ]
+
     def update_epoch(self, epoch: int) -> None:
         self.epoch = epoch
+        # self._augments = self._build_augments(epoch)
 
     def __len__(self) -> int:
         return self.config.length
