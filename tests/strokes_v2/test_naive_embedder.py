@@ -66,14 +66,14 @@ def test_embedding_dim_with_proj():
 def test_output_shape_no_proj():
     emb = make_embedder()
     out = emb(params(Position(0.1, 0.2)))
-    # flat_dim = 2*2 + 3*2 + 1*2 = 12
-    assert out.shape == (1, 12)
+    # flat_dim = 2*2 + 3*2 + 1*2 = 12; NaiveEmbedder produces 1 token → (B, 1, flat_dim)
+    assert out.shape == (1, 1, 12)
 
 
 def test_output_shape_with_proj():
     emb = make_embedder(proj_dim=32)
     out = emb(params(Position(0.1, 0.2)))
-    assert out.shape == (1, 32)
+    assert out.shape == (1, 1, 32)
 
 
 # ---------------------------------------------------------------------------

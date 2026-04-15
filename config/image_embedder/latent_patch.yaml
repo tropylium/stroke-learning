@@ -1,0 +1,19 @@
+type: latent_patch
+
+# Spatial size of the VAE latent (= pixel image_size / 8 for SD VAE).
+# e.g. a 256px image → 32×32 latent.
+image_size: 32
+
+# VAE latent channels (fixed at 4 for Stable Diffusion VAE).
+image_channels: 4
+
+# Patch size for patchification. num_tokens = (image_size // patch_size)².
+# patch_size=8 → 4×4 = 16 tokens (coarse; fast).
+# patch_size=4 → 8×8 = 64 tokens (finer spatial detail).
+patch_size: 8
+
+# num_tokens is auto-computed as (image_size // patch_size)² — do not set manually.
+
+# Output embedding dimension. Must match the ExampleLearner hidden_size
+# and the StrokeEmbedder embedding_dim.
+embedding_dim: 384

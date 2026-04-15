@@ -14,7 +14,7 @@ CFG = TypeVar("CFG", bound=AugmentConfig)
 
 
 class Augment(ABC, Generic[CFG]):
-    def __init__(self, config: CFG):
+    def __init__(self, config: CFG, rng: torch.Generator | None = None):
         self.config = config
 
     @abstractmethod
@@ -98,11 +98,12 @@ def get_augment_class(
     return _AUGMENT_REGISTRY[name]
 
 
-def build_augment(config: dict) -> Augment:
-    """Instantiate a Augment from a plain config dict.
+def build_augment(config: dict, rng: torch.Generator | None = None) -> Augment:
+    """Instantiate an Augment from a plain config dict.
 
     Dispatches on config["type"], validates against the registered config class,
-    and constructs the augment.
+    and constructs the augment.  Pass rng for augments that generate randomness
+    at construction time (e.g. Permute with length specified).
     """
     augment_cls, config_cls = get_augment_class(config["type"])
-    return augment_cls(config_cls(**config))
+    return augment_cls(config_cls(**config), rng=rng)

@@ -33,8 +33,8 @@ class Pad(Augment[PadConfig]):
         ValueError: if forward() receives a list longer than max_length.
     """
 
-    def __init__(self, config: PadConfig):
-        super().__init__(config)
+    def __init__(self, config: PadConfig, rng: torch.Generator | None = None):
+        super().__init__(config, rng)
 
     @override
     def forward(self, stroke_params: list[StrokeParameter]) -> list[StrokeParameter]:

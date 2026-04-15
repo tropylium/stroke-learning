@@ -1,0 +1,113 @@
+defaults:
+  - image_embedder: latent_patch
+  - example_learner: pooling_transformer
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Optional run name (appended to the run directory timestamp).
+name: ""
+
+# Stroke shorthand: names resolved to strokes/{name} in the default dataset directory.
+# Equivalent to listing the full path in stroke_dataset_dirs.
+strokes: []
+
+# Full dataset directory paths — use when the dataset lives outside strokes/.
+# At least one of strokes / stroke_dataset_dirs must be non-empty.
+stroke_dataset_dirs: []
+
+# Unseen stroke evaluation (optional).  Same shorthand/full-path conventions.
+# When non-empty, a separate evaluation is run during training to measure
+# out-of-distribution generalisation.  Uses test_size samples.
+unseen_strokes: []
+unseen_stroke_dataset_dirs: []
+
+# Must match example_learner.num_examples.
+num_examples: 5
+
+# Number of query strokes predicted per data point. Higher values force
+# the ExampleLearner to generalise beyond the specific support examples.
+num_query: 1
+
+# Maximum stroke parameter count across all loaded stroke types (padding target).
+# Must equal the pretrained stroke embedder's num_stroke_params.
+max_num_params: 4
+
+# Augmentation pipeline applied to stroke param tensors.  Augments are applied
+# in the listed order.  Pad must come before Permute (Permute requires fixed
+# length).  Permute with 'length' generates a random permutation fixed per item.
+augments:
+  - type: pad
+    max_length: 4   # keep in sync with max_num_params
+  - type: permute
+    length: 4
+
+# Seed for the dataset RNG.
+dataset_seed: 42
+
+# HuggingFace VAE model ID — used to decode latent outputs for visualisation.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
+
+# ── Stroke model source (choose one) ──────────────────────────────────────
+#
+# Option A (default): load from a pretrained stroke_rendering_v2 run.
+#   Set pretrained_stroke_rendering_run_dir to the run directory path.
+#   Leave stroke_embedder / stroke_renderer as null.
+#
+# Option B: train from scratch — no pretraining needed.
+#   Leave pretrained_stroke_rendering_run_dir empty and set stroke_embedder
+#   and stroke_renderer configs explicitly (see config/stroke_embedder/ and
+#   config/stroke_renderer/ for available options and hyperparameters).
+#
+pretrained_stroke_rendering_run_dir: ""
+pretrained_checkpoint: "final"
+
+# From-scratch stroke model configs (null = use pretrained path above).
+stroke_embedder: null
+stroke_renderer: null
+
+training:
+  epochs: 200
+  batch_size: 64
+
+  # Linear LR warmup before the main schedule.
+  warmup_epochs: 10
+
+  # "constant" (fixed LR) or "cosine" (CosineAnnealingLR after warmup).
+  scheduler: cosine
+
+  weight_decay: 1.0e-4
+
+  # Gradient clipping (0 = disabled).
+  grad_clip: 1.0
+
+  train_size: 9000
+  test_size: 1000
+
+  # First stroke_train_fraction of each stroke dataset is used for training;
+  # the rest is strictly reserved for test evaluation.
+  stroke_train_fraction: 0.9
+
+  # Per-module learning rates. Initialise all equal; tune independently as needed.
+  lr_stroke_embedder: 1.0e-3
+  lr_image_embedder:  1.0e-3
+  lr_example_learner: 1.0e-3
+  lr_renderer:        1.0e-3
+
+wandb:
+  disabled: false
+  project: "stroke-learning|example-learning-v2"
+  entity: null
+  name: null
+  tags: []
+  notes: null
+  log_interval: 1
+  test_interval: 20
+  vis_batch_size: 3   # triples shown: [example_0 | gt_query_0 | pred_query_0]
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
