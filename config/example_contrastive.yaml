@@ -1,0 +1,109 @@
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Optional run name (appended to the run directory timestamp).
+name: ""
+
+# Stroke names (resolved to strokes/{name} automatically).
+# At least one entry required.
+strokes: []
+strokes_ratio: []
+
+# Unseen stroke evaluation (optional).  Same format as strokes.
+# When non-empty, a separate contrastive evaluation is run during training.
+unseen_strokes: []
+unseen_strokes_ratio: []
+
+# Number of support examples per view.
+# Automatically propagated to example_learner.num_examples.
+num_examples: 5
+
+# Maximum stroke parameter count across all loaded stroke types (padding target).
+# Automatically propagated to stroke_embedder.max_tokens.
+max_num_params: 4
+
+# Shared embedding dimension across all three models.
+# Automatically propagated to image_embedder.embedding_dim,
+# example_learner.hidden_size / cond_dim, and stroke_embedder.proj_dim.
+embedding_dim: 384
+
+# Augmentation pipeline applied to stroke param tensors.
+# Pad must come before Permute.
+augments:
+  - type: pad
+    max_length: 4   # keep in sync with max_num_params
+
+# Seed for the dataset RNG.
+dataset_seed: 42
+
+# Contrastive loss variant: "supcon" (Supervised Contrastive, default) or "nt_xent".
+loss_type: supcon
+
+# Contrastive loss temperature.
+temperature: 0.07
+
+# Stroke embedder config. Only type and model-specific hyperparameters are
+# needed here — max_tokens, proj_dim, and num_stroke_params are injected
+# automatically from max_num_params, embedding_dim, and the stroke dataset.
+stroke_embedder:
+  type: param_token
+  num_freqs: 4
+
+# Image embedder config. embedding_dim is injected from the global embedding_dim.
+image_embedder:
+  type: latent_patch
+  patch_size: 4
+
+# Example learner config. hidden_size, cond_dim, and num_examples are injected
+# from embedding_dim and num_examples automatically.
+example_learner:
+  type: pooling_transformer
+  num_layers: 4
+  num_heads: 6
+  dropout: 0.1
+
+training:
+  epochs: 200
+  batch_size: 64
+
+  # Linear LR warmup before the main schedule.
+  warmup_epochs: 10
+
+  # "constant" (fixed LR) or "cosine" (CosineAnnealingLR after warmup).
+  scheduler: cosine
+
+  weight_decay: 1.0e-4
+
+  # Gradient clipping (0 = disabled).
+  grad_clip: 1.0
+
+  train_size: 9000
+  test_size: 1000
+
+  # First stroke_train_fraction of each stroke dataset is used for training;
+  # the rest is strictly reserved for test evaluation.
+  stroke_train_fraction: 0.9
+
+  # Per-module learning rates.
+  lr_stroke_embedder: 1.0e-3
+  lr_image_embedder:  1.0e-3
+  lr_example_learner: 1.0e-3
+
+wandb:
+  disabled: false
+  project: "stroke-learning|example-contrastive"
+  entity: null
+  name: null
+  tags: []
+  notes: null
+  log_interval: 1
+  test_interval: 20
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false

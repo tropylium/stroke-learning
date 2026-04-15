@@ -113,6 +113,7 @@ class ExampleLearningV2Config(BaseModel):
         # Resolve shorthand stroke names → full dataset paths and merge.
         resolved = [f"strokes/{s}" for s in self.strokes]
         self.stroke_dataset_dirs = resolved + self.stroke_dataset_dirs
+        self.strokes = []   # consumed — prevent double-resolution on reload
         if not self.stroke_dataset_dirs:
             raise ValueError(
                 "At least one stroke must be specified via 'strokes' or 'stroke_dataset_dirs'."
@@ -121,6 +122,7 @@ class ExampleLearningV2Config(BaseModel):
         # Resolve unseen shorthand (optional — empty means no unseen evaluation).
         unseen_resolved = [f"strokes/{s}" for s in self.unseen_strokes]
         self.unseen_stroke_dataset_dirs = unseen_resolved + self.unseen_stroke_dataset_dirs
+        self.unseen_strokes = []   # consumed
 
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")

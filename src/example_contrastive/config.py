@@ -1,0 +1,162 @@
+from typing import Literal
+
+from pydantic import BaseModel, model_validator
+
+
+def _normalise_ratio(ratio: list[float], n: int, field: str) -> list[float]:
+    """Normalise a ratio list to sum to 1, or return [] for uniform sampling."""
+    if not ratio:
+        return []
+    if len(ratio) != n:
+        raise ValueError(f"{field} has {len(ratio)} entries but strokes has {n}.")
+    if any(r < 0 for r in ratio):
+        raise ValueError(f"{field} must contain only non-negative values.")
+    total = sum(ratio)
+    if total == 0:
+        raise ValueError(f"{field} must not sum to zero.")
+    return [r / total for r in ratio]
+
+
+class ContrastiveTrainingConfig(BaseModel):
+    model_config = {"extra": "ignore"}
+
+    epochs: int
+    batch_size: int
+    warmup_epochs: int = 10
+    scheduler: Literal["constant", "cosine"] = "cosine"
+    weight_decay: float = 1e-4
+    train_size: int
+    test_size: int
+    grad_clip: float = 1.0
+
+    # Fraction of each underlying stroke dataset reserved for training.
+    stroke_train_fraction: float = 0.9
+
+    # Per-module learning rates.
+    lr_stroke_embedder: float = 1e-4
+    lr_image_embedder: float = 1e-4
+    lr_example_learner: float = 1e-4
+
+
+class ContrastiveWandbConfig(BaseModel):
+    model_config = {"extra": "ignore"}
+
+    disabled: bool = False
+    project: str
+    entity: str | None = None
+    name: str | None = None
+    notes: str | None = None
+    tags: list[str] = []
+    log_interval: int = 1
+    test_interval: int = 20
+
+
+class ContrastiveConfig(BaseModel):
+    model_config = {"extra": "ignore"}
+
+    name: str = ""
+
+    # Stroke names resolved to strokes/{name}.
+    strokes: list[str] = []
+
+    # Optional sampling weights, one per entry in strokes (any positive values,
+    # automatically normalised to sum to 1). Defaults to uniform if omitted.
+    strokes_ratio: list[float] = []
+
+    # Unseen stroke evaluation (optional).
+    unseen_strokes: list[str] = []
+
+    # Optional sampling weights for unseen strokes (same conventions).
+    unseen_strokes_ratio: list[float] = []
+
+    # Resolved at validation time — do not set manually.
+    stroke_dataset_dirs: list[str] = []
+    stroke_weights: list[float] = []
+    unseen_stroke_dataset_dirs: list[str] = []
+    unseen_stroke_weights: list[float] = []
+
+    # Number of support examples per view.
+    # Propagated to example_learner.num_examples automatically.
+    num_examples: int
+
+    # Maximum number of stroke parameters across all loaded stroke types.
+    # Propagated to stroke_embedder.max_tokens automatically.
+    max_num_params: int
+
+    # Shared embedding dimension used across all three models.
+    # Propagated to image_embedder.embedding_dim, example_learner.hidden_size,
+    # example_learner.cond_dim, and stroke_embedder.proj_dim automatically.
+    # Individual sub-configs can still override after propagation if needed.
+    embedding_dim: int
+
+    # Augmentation pipeline applied to stroke param tensors in order.
+    augments: list[dict] = []
+
+    # Seed for the dataset RNG.
+    dataset_seed: int = 42
+
+    # Contrastive loss variant.
+    # "supcon"  — Supervised Contrastive Loss (Khosla et al., 2020). Uses
+    #             stroke_idx labels so all same-type items in a batch are
+    #             treated as positives, eliminating false negatives.
+    # "nt_xent" — NT-Xent / SimCLR. Only the paired view is treated as a
+    #             positive; useful when there are many stroke types and
+    #             false negatives become rare.
+    loss_type: Literal["supcon", "nt_xent"] = "supcon"
+
+    # Temperature for the contrastive loss (both supcon and nt_xent).
+    temperature: float = 0.07
+
+    # Stroke embedder and image embedder + example learner configs.
+    # All three are required — there is no pretrained path for this task.
+    # Fields propagated from the global config (num_examples, max_num_params,
+    # embedding_dim) do not need to be repeated in these dicts.
+    stroke_embedder: dict
+    image_embedder: dict
+    example_learner: dict
+
+    training: ContrastiveTrainingConfig
+    wandb: ContrastiveWandbConfig
+
+    @model_validator(mode="after")
+    def _validate(self):
+        if not self.strokes:
+            raise ValueError("At least one stroke must be specified via 'strokes'.")
+        self.stroke_dataset_dirs = [f"strokes/{s}" for s in self.strokes]
+        self.stroke_weights = _normalise_ratio(self.strokes_ratio, len(self.strokes), "strokes_ratio")
+        self.strokes = []        # consumed — prevent double-resolution on reload
+        self.strokes_ratio = []  # consumed
+
+        self.unseen_stroke_dataset_dirs = [f"strokes/{s}" for s in self.unseen_strokes]
+        self.unseen_stroke_weights = _normalise_ratio(self.unseen_strokes_ratio, len(self.unseen_strokes), "unseen_strokes_ratio")
+        self.unseen_strokes = []        # consumed
+        self.unseen_strokes_ratio = []  # consumed
+
+        if self.num_examples < 1:
+            raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
+
+        if self.temperature <= 0:
+            raise ValueError(f"temperature must be > 0, got {self.temperature}")
+
+        # ── Propagate global values into sub-configs ──────────────────────
+        # Global values take precedence; sub-configs can still set other fields.
+        self.example_learner = {
+            **self.example_learner,
+            "num_examples": self.num_examples,
+            "hidden_size":  self.embedding_dim,
+            "cond_dim":     self.embedding_dim,
+        }
+        self.image_embedder = {
+            **self.image_embedder,
+            "embedding_dim": self.embedding_dim,
+        }
+        # proj_dim is param_token-specific; only propagate when present or when
+        # the embedder type is param_token (it won't hurt other types to include it
+        # since unknown fields are ignored during model construction).
+        self.stroke_embedder = {
+            **self.stroke_embedder,
+            "max_tokens": self.max_num_params,
+            "proj_dim":   self.embedding_dim,
+        }
+
+        return self
