@@ -3,6 +3,8 @@ from typing import Any, Type
 
 import drawsvg
 import torch
+from pydantic import BaseModel
+from pydantic_core import PydanticUndefinedType
 
 # re-export stroke parameters for convenience
 from .stroke_params import (
@@ -26,39 +28,78 @@ class Stroke(ABC):
     """
     Base class for all stroke types.
 
-    Subclasses declare their parameters as class-level type annotations and
-    optionally override the default generator for any field by defining a
-    class attribute named `<field>_gen`:
+    Subclasses declare their stroke parameters as StrokeParameter type annotations
+    and optionally override per-field generators with `<field>_gen` class attributes:
 
         class Circle(Stroke):
             center: Position
             fill_color: Color
             radius: Length
-            radius_gen = LengthGen(bias="small")  # override default
+            radius_gen = LengthGen(bias="small")
 
             def draw(self, drawing): ...
 
-    __init_subclass__ inspects these declarations and auto-generates:
-      - __init__(self, **kwargs): uses the provided kwarg value directly.
-      - _field_annotations: ordered dict of field name → StrokeParameter type
-      - _field_gens: ordered dict of field name → StrokeParameterGen instance
+    Subclasses may also declare a Pydantic ``Config`` inner class to expose
+    configuration that controls how strokes are generated:
+
+        class Shape(Stroke):
+            class Config(BaseModel):
+                t: Literal["circle", "square", "diamond", "ring"] = "circle"
+
+            center: Position
+            ...
+
+    Configured variants are obtained via ``get_stroke_class``, which lazily
+    creates and caches a dynamic subclass with the config baked in at the
+    class level (``cls._config``).  All instances of that variant automatically
+    use the baked-in config — no per-instance config kwarg needed:
+
+        ShapeSquare = get_stroke_class("shape t=square")
+        strokes = ShapeSquare.generate(100)          # all squares
+        s = ShapeSquare.from_tensor(row)             # unambiguous — config known
+
+    ``__init_subclass__`` auto-generates for each user-defined subclass:
+      - ``_field_annotations``: ordered dict of field name → StrokeParameter type
+      - ``_field_gens``:         ordered dict of field name → StrokeParameterGen
+      - ``Config``:              default empty BaseModel if not declared
+      - ``__init__(self, **stroke_param_kwargs)``
+      - ``generate(cls, num, rng=None)``  — classmethod
+
+    Dynamic configured variants (created by ``get_stroke_class``) skip
+    ``__init_subclass__`` processing and inherit everything from their base.
     """
 
-    # populated by __init_subclass__ on each concrete subclass
+    # populated by __init_subclass__ on each concrete user-defined subclass
     _field_annotations: dict[str, type[StrokeParameter]]
     _field_gens: dict[str, StrokeParameterGen]
+
+    # Pydantic Config model class — set by __init_subclass__
+    Config: type[BaseModel]
+
+    # Set on dynamic configured variants by get_stroke_class — never set on
+    # user-defined subclasses directly.
+    _config: "BaseModel | None"
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
 
-        # collect *_gen overrides declared as class attributes
+        # Dynamic configured variants created by get_stroke_class carry _config
+        # in their __dict__.  They inherit _field_annotations, _field_gens,
+        # Config, __init__, and generate from the base class unchanged.
+        if "_config" in cls.__dict__:
+            return
+
+        # ── Config ────────────────────────────────────────────────────────────
+        if "Config" not in cls.__dict__ and not hasattr(cls, "Config"):
+            cls.Config = type(f"{cls.__name__}Config", (BaseModel,), {})
+
+        # ── Stroke param annotations ──────────────────────────────────────────
         gen_overrides: dict[str, StrokeParameterGen] = {
             name[:-4]: val
             for name, val in cls.__dict__.items()
             if name.endswith("_gen") and isinstance(val, StrokeParameterGen)
         }
 
-        # collect field annotations (skip *_gen and non-StrokeParameter entries)
         field_annotations: dict[str, type[StrokeParameter]] = {
             name: typ
             for name, typ in cls.__annotations__.items()
@@ -67,14 +108,12 @@ class Stroke(ABC):
             and issubclass(typ, StrokeParameter)
         }
 
-        # validate: every gen override must match a declared field
         for name in gen_overrides:
             assert name in field_annotations, (
                 f"'{name}_gen' on {cls.__name__} overrides unknown field '{name}'. "
                 f"Declared fields: {list(field_annotations)}"
             )
 
-        # build per-field generator map
         field_gens: dict[str, StrokeParameterGen] = {
             name: gen_overrides.get(name, _DEFAULT_GENS[typ])
             for name, typ in field_annotations.items()
@@ -83,25 +122,36 @@ class Stroke(ABC):
         cls._field_annotations = field_annotations
         cls._field_gens = field_gens
 
-        # __init__: strict, all fields required as keyword arguments
+        # ── __init__ ──────────────────────────────────────────────────────────
+        # All stroke params are required keyword arguments.  The config is
+        # taken from the class-level _config (dynamic variant) if present,
+        # otherwise defaults to cls.Config().
+        # Note: uses type(self) rather than the closed-over cls so that dynamic
+        # variants (which inherit this __init__) see their own _config.
         def __init__(self, **kwargs):
             object.__setattr__(self, "_params", {})
+            baked = getattr(type(self), "_config", None)
+            object.__setattr__(self, "config", baked if baked is not None else cls.Config())
             for name in field_gens:
                 if name not in kwargs:
                     raise TypeError(
-                        f"{cls.__name__}.__init__() missing required field '{name}'. "
-                        f"Use {cls.__name__}.generate() for random construction."
+                        f"{type(self).__name__}.__init__() missing required field '{name}'. "
+                        f"Use {type(self).__name__}.generate() for random construction."
                     )
                 setattr(self, name, kwargs[name])
 
         cls.__init__ = __init__
 
-        # generate(): samples all fields from their generators
+        # ── generate() ───────────────────────────────────────────────────────
+        # Classmethod so dynamic variants (ShapeSquare.generate(100)) produce
+        # instances of the correct configured class automatically.
         @classmethod
         def generate(klass, num: int, rng: torch.Generator | None = None):
-            return [klass(**{name: gen.sample(rng) for name, gen in field_gens.items()}) for _ in range(num)]
+            return [
+                klass(**{name: gen.sample(rng) for name, gen in klass._field_gens.items()})
+                for _ in range(num)
+            ]
 
-        # allow for overriding the generate method
         if "generate" not in cls.__dict__:
             cls.generate = generate
 
@@ -125,21 +175,15 @@ class Stroke(ABC):
         return torch.stack([p.to_tensor() for p in self._params.values()])
 
     def to_param_list(self) -> list[StrokeParameter]:
-        """Return the stroke's parameters as an ordered list.
-
-        The list contains exactly num_params entries in field-declaration order,
-        with no Null padding. Suitable for passing directly to Augment.forward().
-        """
+        """Return the stroke's parameters as an ordered list."""
         return list(self._params.values())
 
     @classmethod
     def from_param_list(cls, params: list[StrokeParameter]) -> "Stroke":
         """Reconstruct a stroke from an ordered list of StrokeParameter instances.
 
-        Positionally maps params[i] to the i-th declared field. If the list is
-        longer than the number of fields (e.g. it was padded), trailing entries
-        are ignored. Raises ValueError if the list is shorter than the number of
-        declared fields.
+        For configured variants (``ShapeSquare.from_param_list(...)``) the
+        baked-in config is used automatically.
         """
         n_fields = len(cls._field_annotations)
         if len(params) < n_fields:
@@ -147,11 +191,7 @@ class Stroke(ABC):
                 f"{cls.__name__}.from_param_list() expects at least "
                 f"{n_fields} parameters, got {len(params)}."
             )
-        kwargs = {
-            name: params[i]
-            for i, name in enumerate(cls._field_annotations)
-        }
-        return cls(**kwargs)
+        return cls(**{name: params[i] for i, name in enumerate(cls._field_annotations)})
 
     @classmethod
     def batch_to_tensor(cls, strokes: list["Stroke"]) -> torch.Tensor:
@@ -159,22 +199,32 @@ class Stroke(ABC):
 
     @classmethod
     def from_tensor(cls, tensor: torch.Tensor) -> "Stroke":
-        """Reconstruct a stroke instance from a (num_params, 4) tensor."""
-        kwargs = {
+        """Reconstruct a stroke from a (num_params, 4) tensor.
+
+        For configured variants (``ShapeSquare.from_tensor(...)``) the
+        baked-in config is used automatically.
+        """
+        return cls(**{
             name: typ.from_tensor_row(tensor[i])
             for i, (name, typ) in enumerate(cls._field_annotations.items())
-        }
-        return cls(**kwargs)
+        })
 
     @classmethod
     def batch_from_tensor(cls, tensor: torch.Tensor) -> list["Stroke"]:
         return [cls.from_tensor(tensor[i]) for i in range(tensor.shape[0])]
 
     def __repr__(self) -> str:
-        params_str = ", ".join(
-            f"{name}={param}" for name, param in self._params.items()
-        )
-        return f"{type(self).__name__}({params_str})"
+        parts = [f"{name}={param}" for name, param in self._params.items()]
+        # Show config values that are required (no default) or differ from default
+        actual_cls = type(self)
+        for key, field_info in actual_cls.Config.model_fields.items():
+            val = getattr(self.config, key)
+            default = field_info.default
+            if isinstance(default, PydanticUndefinedType) or val != default:
+                parts.append(f"{key}={val!r}")
+        # Use base class name for configured variants to keep repr readable
+        base_name = actual_cls.__bases__[0].__name__ if getattr(actual_cls, "_config", None) is not None else actual_cls.__name__
+        return f"{base_name}({', '.join(parts)})"
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +232,7 @@ class Stroke(ABC):
 # ---------------------------------------------------------------------------
 
 _STROKE_REGISTRY: dict[str, Type[Stroke]] = {}
+_CONFIGURED_CACHE: dict[str, Type[Stroke]] = {}
 
 
 def register(name: str):
@@ -192,12 +243,62 @@ def register(name: str):
     return decorator
 
 
-def get_stroke_class(name: str) -> Type[Stroke]:
-    if name not in _STROKE_REGISTRY:
+def get_stroke_class(name_str: str) -> Type[Stroke]:
+    """Return a fully-configured stroke class for the given name string.
+
+    Format: ``"registry_name [key=value ...]"``
+
+    For plain names ``"circle"`` the registered class is returned directly.
+    For parameterised names ``"shape t=square"`` a dynamic subclass is lazily
+    created with the validated config baked in as ``cls._config``, then cached
+    so repeated calls with the same string return the identical class object.
+
+    kv pairs are sorted canonically so ``"shape t=square"`` and
+    ``"shape  t=square"`` both resolve to the same cached class.
+
+    Raises:
+        KeyError:         unknown registry name
+        ValidationError:  invalid config key/value (from Pydantic)
+        ValueError:       malformed token (not ``key=value``)
+    """
+    parts = name_str.split()
+    if not parts:
+        raise ValueError("get_stroke_class: empty name string.")
+
+    registry_name = parts[0]
+    kv_pairs = sorted(parts[1:])
+    canonical = " ".join([registry_name] + kv_pairs)
+
+    if canonical in _CONFIGURED_CACHE:
+        return _CONFIGURED_CACHE[canonical]
+
+    base_cls = _STROKE_REGISTRY.get(registry_name)
+    if base_cls is None:
         raise KeyError(
-            f"Unknown stroke '{name}'. Registered: {list(_STROKE_REGISTRY)}"
+            f"Unknown stroke '{registry_name}'. Registered: {list(_STROKE_REGISTRY)}"
         )
-    return _STROKE_REGISTRY[name]
+
+    if not kv_pairs:
+        _CONFIGURED_CACHE[canonical] = base_cls
+        return base_cls
+
+    # Parse k=v tokens into a raw dict; Pydantic handles type coercion.
+    raw: dict[str, str] = {}
+    for token in kv_pairs:
+        if "=" not in token:
+            raise ValueError(f"get_stroke_class: expected 'key=value', got '{token!r}'.")
+        key, val = token.split("=", 1)
+        raw[key] = val
+
+    config = base_cls.Config.model_validate(raw)
+
+    # Dynamic subclass — _config in __dict__ signals __init_subclass__ to skip
+    # all field/generator processing (inherits everything from base_cls).
+    variant = type(f"{base_cls.__name__}[{canonical}]", (base_cls,), {"_config": config})
+
+    _CONFIGURED_CACHE[canonical] = variant
+    return variant
+
 
 __all__ = [
     "Stroke",
