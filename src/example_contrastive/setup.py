@@ -39,6 +39,7 @@ def setup_datasets(
     cfg: ContrastiveConfig,
     logger: logging.Logger,
     device: torch.device,
+    batch_size: int | None = None,
 ) -> tuple[ContrastiveDataset, DataLoader, DataLoader]:
     """Load stroke datasets and build separate train/test ContrastiveDataLoaders."""
     stroke_datasets = [
@@ -86,8 +87,9 @@ def setup_datasets(
         logger=logger,
     )
 
-    train_loader = DataLoader(train_dataset, batch_size=cfg.training.batch_size, shuffle=True)
-    test_loader  = DataLoader(test_dataset,  batch_size=cfg.training.batch_size)
+    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    train_loader = DataLoader(train_dataset, batch_size=bs, shuffle=True)
+    test_loader  = DataLoader(test_dataset,  batch_size=bs)
     return train_dataset, train_loader, test_loader
 
 
@@ -95,6 +97,7 @@ def setup_unseen_loader(
     cfg: ContrastiveConfig,
     logger: logging.Logger,
     device: torch.device,
+    batch_size: int | None = None,
 ) -> tuple["ContrastiveDataset | None", "DataLoader | None"]:
     """Build an evaluation dataset + DataLoader for unseen strokes.
 
@@ -127,7 +130,8 @@ def setup_unseen_loader(
         stroke_weights=unseen_weights,
     )
     unseen_dataset = ContrastiveDataset(dataset_cfg, logger=logger)
-    return unseen_dataset, DataLoader(unseen_dataset, batch_size=cfg.training.batch_size)
+    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    return unseen_dataset, DataLoader(unseen_dataset, batch_size=bs)
 
 
 # ---------------------------------------------------------------------------

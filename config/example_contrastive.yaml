@@ -79,6 +79,10 @@ training:
   # Gradient clipping (0 = disabled).
   grad_clip: 1.0
 
+  # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
+  # Speeds up training significantly after a one-time warm-up compilation.
+  compile: false
+
   train_size: 9000
   test_size: 1000
 

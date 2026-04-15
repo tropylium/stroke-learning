@@ -29,6 +29,9 @@ class ContrastiveTrainingConfig(BaseModel):
     test_size: int
     grad_clip: float = 1.0
 
+    # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
+    compile: bool = False
+
     # Fraction of each underlying stroke dataset reserved for training.
     stroke_train_fraction: float = 0.9
 

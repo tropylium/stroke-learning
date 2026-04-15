@@ -115,6 +115,7 @@ class ContrastiveRun:
         device: torch.device,
         run_dir: Path,
         logger: logging.Logger | None = None,
+        batch_size: int | None = None,
     ) -> "ContrastiveRun":
         """Start a fresh run from a config.
 
@@ -123,7 +124,7 @@ class ContrastiveRun:
         """
         log = logger or _NULL_LOGGER
         log.info(f"Run directory: {run_dir}")
-        return cls._init(cfg, device, run_dir, log)
+        return cls._init(cfg, device, run_dir, log, batch_size=batch_size)
 
     @classmethod
     def from_checkpoint(
@@ -204,10 +205,11 @@ class ContrastiveRun:
         device: torch.device,
         run_dir: Path,
         log: logging.Logger,
+        batch_size: int | None = None,
     ) -> "ContrastiveRun":
         """Shared construction body used by new()."""
-        dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
-        unseen_dataset, unseen_loader = setup_unseen_loader(cfg, log, device)
+        dataset, train_loader, test_loader = setup_datasets(cfg, log, device, batch_size=batch_size)
+        unseen_dataset, unseen_loader = setup_unseen_loader(cfg, log, device, batch_size=batch_size)
 
         stroke_embedder, image_embedder, example_learner = setup_models(
             cfg, dataset.config.stroke_datasets, log, device
@@ -216,10 +218,6 @@ class ContrastiveRun:
         optimizer, scheduler = make_optimizer_scheduler(
             cfg, stroke_embedder, image_embedder, example_learner
         )
-
-        with open(run_dir / "config.yaml", "w") as f:
-            yaml.dump(cfg.model_dump(), f)
-        log.info(f"Config saved to {run_dir / 'config.yaml'}")
 
         return cls(
             cfg=cfg,
