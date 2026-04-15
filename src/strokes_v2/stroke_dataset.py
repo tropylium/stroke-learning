@@ -1,4 +1,6 @@
 import logging
+import math
+import random
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,18 +25,55 @@ LATENT_ENCODE_BATCH_SIZE = 64
 #   "all"     — both         (params, image, latent); raises if latents.npz is absent
 StrokeDatasetMode = Literal["images", "latents", "all"]
 
+_SHARD_DIR_FMT = "shard_{:04d}"
+
+
+def stroke_name_to_dir(stroke_name: str) -> str:
+    """Convert a stroke name string to a canonical directory name.
+
+    The registry name is kept first; any ``key=value`` config pairs are sorted
+    alphabetically for a stable canonical order, then joined back with spaces:
+
+        "circle"              → "circle"
+        "shape t=square"      → "shape t=square"
+        "line b=foo a=1"      → "line a=1 b=foo"   (pairs sorted alphabetically)
+    """
+    parts = stroke_name.split()
+    registry_name = parts[0]
+    kv_pairs = sorted(parts[1:])
+    return " ".join([registry_name] + kv_pairs)
+
 
 class StrokeDatasetConfig(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
     save_dir: Path
-    stroke_name: str   # registry key, e.g. "circle"
+    stroke_name: str   # registry key, e.g. "circle" or "shape t=square"
     length: int
     seed: int
     image_size: int
+    shard_size: int = 2000
+
+    @property
+    def num_shards(self) -> int:
+        return math.ceil(self.length / self.shard_size)
 
     @property
     def stroke_cls(self) -> type[Stroke]:
+        """Return the fully-configured stroke class for this dataset.
+
+        For plain names (``"circle"``) returns the registered class.
+        For parameterised names (``"shape t=square"``) returns a lazily-created
+        dynamic subclass with the config baked in.
+        """
         return get_stroke_class(self.stroke_name)
+
+    def shard_dir(self, shard_idx: int) -> Path:
+        return self.save_dir / _SHARD_DIR_FMT.format(shard_idx)
+
+    def shard_length(self, shard_idx: int) -> int:
+        """Number of examples in shard `shard_idx` (last shard may be smaller)."""
+        start = shard_idx * self.shard_size
+        return min(self.shard_size, self.length - start)
 
     @classmethod
     def load(cls, config_path: Path) -> "StrokeDatasetConfig":
@@ -57,16 +96,29 @@ class StrokeDatasetConfig(BaseModel):
 class StrokeDataset(Dataset):
     """
     Dataset of stroke parameter tensors and their rendered images for a single
-    stroke type.
-
-    All data is stored in memory for fast access and persisted to disk for
-    reproducibility across runs. Images are always RGBA.
+    stroke type. Data is stored in fixed-size shards and loaded eagerly.
 
     Directory structure:
         save_dir/
-        ├── config.yaml       # Dataset configuration
-        ├── params.pt         # Stroke parameters (N, num_params, 4)
-        └── images.npz        # Rendered images (N, H, W, 4) uint8
+        ├── config.yaml
+        ├── shard_0000/
+        │   ├── params.pt     # (≤shard_size, num_params, 4)
+        │   ├── images.npz    # (≤shard_size, H, W, 4) uint8
+        │   └── latents.npz   # (≤shard_size, 4, H//8, W//8)  [optional]
+        ├── shard_0001/
+        │   └── ...
+
+    Partial loading
+    ---------------
+    ``max_examples`` limits how many examples are loaded (rounded up to whole
+    shards, then truncated exactly).  ``selection_seed`` controls which shards
+    are chosen:
+
+        load_from_dir(save_dir, logger, max_examples=4000)
+        # → first 2 shards (lowest indices, deterministic)
+
+        load_from_dir(save_dir, logger, max_examples=4000, selection_seed=7)
+        # → 2 shards sampled randomly with seed 7
     """
 
     CONFIG_FILE = "config.yaml"
@@ -82,15 +134,20 @@ class StrokeDataset(Dataset):
         device: torch.device = None,
         input_config: StrokeDatasetConfig = None,
         mode: "StrokeDatasetMode" = "images",
+        max_examples: int | None = None,
+        selection_seed: int | None = None,
     ) -> "StrokeDataset":
         """Load a stroke dataset from a directory.
 
         Args:
-            save_dir: Directory containing the saved dataset.
-            logger: Logger for informational messages.
-            device: Device to load tensors onto (default: CPU).
-            input_config: Optional config to validate against the saved one.
-            mode: Which arrays to load — "images", "latents", or "all".
+            save_dir:       Directory containing the saved dataset.
+            logger:         Logger for informational messages.
+            device:         Device to load tensors onto (default: CPU).
+            input_config:   Optional config to validate against the saved one.
+            mode:           Which arrays to load — "images", "latents", or "all".
+            max_examples:   Load at most this many examples.
+            selection_seed: When set, randomly sample the required shards instead
+                            of taking the lowest-indexed ones.
         """
         config = StrokeDatasetConfig.load(save_dir / cls.CONFIG_FILE)
         if input_config is not None and config != input_config:
@@ -99,7 +156,8 @@ class StrokeDataset(Dataset):
                 f"  expected: {input_config}\n"
                 f"  loaded:   {config}"
             )
-        return cls(config, logger, device, mode=mode)
+        return cls(config, logger, device, mode=mode,
+                   max_examples=max_examples, selection_seed=selection_seed)
 
     @classmethod
     def generate_and_save(
@@ -110,72 +168,63 @@ class StrokeDataset(Dataset):
         vae_device: torch.device = None,
         reconstruct_error_threshold: float = 1e-4,
     ) -> None:
-        """Generate a new stroke dataset and save it to disk.
+        """Generate a new stroke dataset and save it to disk one shard at a time.
 
         Args:
             config:                       Dataset configuration.
             logger:                       Logger for informational messages.
             vae:                          Optional frozen AutoencoderKL (or compatible) VAE.
-                                          When provided, each rendered image is encoded to a
-                                          latent and saved as ``latents.npz`` alongside the
-                                          image data. The VAE should already be in eval mode;
-                                          it is not moved between devices here.
+                                          When provided, images are encoded to latents and
+                                          saved alongside the image data.
             vae_device:                   Device the VAE lives on. Defaults to CPU if not given.
             reconstruct_error_threshold:  Maximum acceptable per-batch MSE between the original
                                           composited RGB images and the VAE round-trip
                                           reconstructions. Raises ``ValueError`` immediately if
-                                          any batch exceeds this value, catching misconfigured
-                                          VAEs or preprocessing bugs early.
+                                          exceeded.
         """
         save_dir = config.save_dir
         save_dir.mkdir(parents=True, exist_ok=True)
+        config.save(save_dir / cls.CONFIG_FILE)
 
         rng = torch.Generator(device="cpu").manual_seed(config.seed)
         stroke_cls = config.stroke_cls
-
-        logger.info(f"Generating {config.length} '{config.stroke_name}' stroke parameters...")
-        strokes, images = _generate_strokes_and_images(
-            stroke_cls=stroke_cls,
-            num=config.length,
-            image_size=config.image_size,
-            rng=rng,
-        )
-        logger.info(f"Generated {len(strokes)} strokes and rendered {len(images)} images.")
-
-        # params: (N, num_params, 4), always saved as CPU tensor
-        param_tensor = stroke_cls.batch_to_tensor(strokes)
         num_params = len(stroke_cls._field_annotations)
-        assert param_tensor.shape == (config.length, num_params, 4), (
-            f"Unexpected params shape: {param_tensor.shape}"
+        vae_dev = vae_device or torch.device("cpu")
+
+        logger.info(
+            f"Generating {config.length} '{config.stroke_name}' strokes "
+            f"in {config.num_shards} shard(s) of up to {config.shard_size} each..."
         )
 
-        # images: (N, H, W, 4) uint8
-        images_np = np.stack([np.array(img) for img in images])
-        expected_shape = (config.length, config.image_size, config.image_size, IMAGE_CHANNELS)
-        assert images_np.shape == expected_shape, (
-            f"Expected images shape {expected_shape}, got {images_np.shape}"
-        )
-        assert images_np.dtype == np.uint8
+        for shard_idx in range(config.num_shards):
+            shard_size = config.shard_length(shard_idx)
+            shard_dir = config.shard_dir(shard_idx)
+            shard_dir.mkdir(parents=True, exist_ok=True)
 
-        config.save(save_dir / cls.CONFIG_FILE)
-        torch.save(param_tensor, save_dir / cls.PARAMS_FILE)
-        np.savez_compressed(save_dir / cls.IMAGES_FILE, images=images_np)
-        logger.info(f"Saved params and images to {save_dir}")
+            logger.info(f"Shard {shard_idx:04d}: generating {shard_size} strokes...")
+            strokes, images = _generate_strokes_and_images(
+                stroke_cls, shard_size, config.image_size, rng
+            )
 
-        if vae is not None:
-            device = vae_device or torch.device("cpu")
-            logger.info(f"Encoding {config.length} images to VAE latents on {device}...")
-            latents_np = _encode_images_to_latents(
-                images_np,
-                vae,
-                device,
-                reconstruct_error_threshold=reconstruct_error_threshold,
-            )
-            np.savez_compressed(save_dir / cls.LATENTS_FILE, latents=latents_np)
-            logger.info(
-                f"Latents saved to {save_dir / cls.LATENTS_FILE} "
-                f"(shape: {latents_np.shape})"
-            )
+            param_tensor = stroke_cls.batch_to_tensor(strokes)
+            assert param_tensor.shape == (shard_size, num_params, 4)
+
+            images_np = np.stack([np.array(img) for img in images])
+            assert images_np.shape == (shard_size, config.image_size, config.image_size, IMAGE_CHANNELS)
+            assert images_np.dtype == np.uint8
+
+            torch.save(param_tensor, shard_dir / cls.PARAMS_FILE)
+            np.savez_compressed(shard_dir / cls.IMAGES_FILE, images=images_np)
+            logger.info(f"Shard {shard_idx:04d}: params + images saved to {shard_dir}")
+
+            if vae is not None:
+                logger.info(f"Shard {shard_idx:04d}: encoding {shard_size} images to VAE latents...")
+                latents_np = _encode_images_to_latents(
+                    images_np, vae, vae_dev,
+                    reconstruct_error_threshold=reconstruct_error_threshold,
+                )
+                np.savez_compressed(shard_dir / cls.LATENTS_FILE, latents=latents_np)
+                logger.info(f"Shard {shard_idx:04d}: latents saved (shape: {latents_np.shape})")
 
         logger.info(f"Dataset saved to {save_dir}")
 
@@ -185,19 +234,18 @@ class StrokeDataset(Dataset):
         logger: logging.Logger,
         device: torch.device = None,
         mode: "StrokeDatasetMode" = "images",
+        max_examples: int | None = None,
+        selection_seed: int | None = None,
     ):
         """Load a stroke dataset into memory.
 
         Args:
-            config: Dataset configuration.
-            logger: Logger for informational messages.
-            device: Device to load tensors onto (default: CPU).
-            mode: Which arrays to load and return from ``__getitem__``:
-                  "images"  → load only images,  returns (params, image)
-                  "latents" → load only latents, returns (params, latent)
-                  "all"     → load both,          returns (params, image, latent)
-                  "latents" and "all" raise ``FileNotFoundError`` when latents.npz
-                  is absent.
+            config:         Dataset configuration.
+            logger:         Logger for informational messages.
+            device:         Device to load tensors onto (default: CPU).
+            mode:           Which arrays to load and return from ``__getitem__``.
+            max_examples:   Load at most this many examples.
+            selection_seed: Shard selection seed (see class docstring).
         """
         self.config = config
         self.mode = mode
@@ -205,51 +253,92 @@ class StrokeDataset(Dataset):
 
         stroke_cls = config.stroke_cls
         num_params = len(stroke_cls._field_annotations)
+        total_shards = config.num_shards
 
-        # params: (N, num_params, 4) — always loaded
-        self.stroke_param_tensors: torch.Tensor = torch.load(
-            config.save_dir / self.PARAMS_FILE,
-            map_location=self.device,
-            weights_only=True,
-        )
-        assert self.stroke_param_tensors.shape == (config.length, num_params, 4), (
-            f"Expected params shape ({config.length}, {num_params}, 4), "
-            f"got {self.stroke_param_tensors.shape}"
-        )
+        # Decide which shards to load
+        if max_examples is None:
+            shards_to_load = list(range(total_shards))
+        else:
+            k = min(math.ceil(max_examples / config.shard_size), total_shards)
+            if selection_seed is None:
+                shards_to_load = list(range(k))
+            else:
+                rng = random.Random(selection_seed)
+                shards_to_load = sorted(rng.sample(range(total_shards), k))
 
-        # images: (N, H, W, 4) uint8 → (N, 4, H, W) float [0, 1]
-        if mode in ("images", "all"):
-            images_np = np.load(config.save_dir / self.IMAGES_FILE)["images"]
-            expected_shape = (config.length, config.image_size, config.image_size, IMAGE_CHANNELS)
-            assert images_np.shape == expected_shape, (
-                f"Expected images shape {expected_shape}, got {images_np.shape}"
+        param_parts: list[torch.Tensor] = []
+        image_parts: list[np.ndarray] = []
+        latent_parts: list[np.ndarray] = []
+
+        for shard_idx in shards_to_load:
+            shard_dir = config.shard_dir(shard_idx)
+            shard_len = config.shard_length(shard_idx)
+
+            p = torch.load(
+                shard_dir / self.PARAMS_FILE,
+                map_location="cpu",
+                weights_only=True,
             )
-            assert images_np.dtype == np.uint8
+            assert p.shape == (shard_len, num_params, 4), (
+                f"Shard {shard_idx}: expected params ({shard_len}, {num_params}, 4), got {p.shape}"
+            )
+            param_parts.append(p)
+
+            if mode in ("images", "all"):
+                img = np.load(shard_dir / self.IMAGES_FILE)["images"]
+                assert img.shape == (shard_len, config.image_size, config.image_size, IMAGE_CHANNELS)
+                image_parts.append(img)
+
+            if mode in ("latents", "all"):
+                latents_path = shard_dir / self.LATENTS_FILE
+                if not latents_path.exists():
+                    raise FileNotFoundError(
+                        f"Dataset mode='{mode}' requires latents.npz but it was not found at "
+                        f"{latents_path}. Re-run create_stroke_dataset.py to generate latents."
+                    )
+                latent_parts.append(np.load(latents_path)["latents"])
+
+        params_all = torch.cat(param_parts, dim=0)
+        images_all = np.concatenate(image_parts, axis=0) if image_parts else None
+        latents_all = np.concatenate(latent_parts, axis=0) if latent_parts else None
+
+        # Truncate to exact max_examples
+        if max_examples is not None and max_examples < len(params_all):
+            params_all = params_all[:max_examples]
+            if images_all is not None:
+                images_all = images_all[:max_examples]
+            if latents_all is not None:
+                latents_all = latents_all[:max_examples]
+
+        self._length = len(params_all)
+        self.stroke_param_tensors: torch.Tensor = params_all.to(self.device)
+
+        if images_all is not None:
             self.image_tensors: torch.Tensor | None = (
-                torch.from_numpy(images_np).permute(0, 3, 1, 2).to(self.device).float() / 255.0
+                torch.from_numpy(images_all).permute(0, 3, 1, 2).to(self.device).float() / 255.0
             )
         else:
             self.image_tensors = None
 
-        # latents: (N, 4, H//8, W//8) float32
-        if mode in ("latents", "all"):
-            latents_path = config.save_dir / self.LATENTS_FILE
-            if not latents_path.exists():
-                raise FileNotFoundError(
-                    f"Dataset mode='{mode}' requires latents.npz but it was not found at "
-                    f"{latents_path}. Re-run create_stroke_dataset.py to generate latents."
-                )
-            latents_np = np.load(latents_path)["latents"]
-            self.latent_tensors: torch.Tensor | None = torch.from_numpy(latents_np).to(self.device)
+        if latents_all is not None:
+            self.latent_tensors: torch.Tensor | None = torch.from_numpy(latents_all).to(self.device)
         else:
             self.latent_tensors = None
+
+        if len(shards_to_load) < total_shards:
+            shard_desc = f"shards {shards_to_load} of {total_shards}"
+        else:
+            shard_desc = f"all {total_shards} shard(s)"
 
         parts = [f"params: {self.stroke_param_tensors.shape}"]
         if self.image_tensors is not None:
             parts.append(f"images: {self.image_tensors.shape}")
         if self.latent_tensors is not None:
             parts.append(f"latents: {self.latent_tensors.shape}")
-        logger.info(f"Dataset loaded [{mode}]: {config.length} samples ({', '.join(parts)})")
+        logger.info(
+            f"Dataset loaded [{mode}, {shard_desc}]: "
+            f"{self._length} examples ({', '.join(parts)})"
+        )
 
     @property
     def num_params(self) -> int:
@@ -260,7 +349,7 @@ class StrokeDataset(Dataset):
         return self.latent_tensors is not None
 
     def __len__(self) -> int:
-        return self.config.length
+        return self._length
 
     def __getitem__(
         self, index: int
@@ -282,7 +371,6 @@ class StrokeDataset(Dataset):
             return params, self.image_tensors[index]
         if self.mode == "latents":
             return params, self.latent_tensors[index]
-        # mode == "all"
         return params, self.image_tensors[index], self.latent_tensors[index]
 
 

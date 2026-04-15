@@ -29,5 +29,5 @@ runs
 # Data
 data
 data/
-strokes
-strokes/
+/strokes
+/strokes/
