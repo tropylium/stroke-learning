@@ -48,10 +48,23 @@ dataset_seed: 42
 # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
-# Path to a completed stroke_rendering_v2 run directory.
-# The stroke embedder and renderer are loaded from this checkpoint.
+# ── Stroke model source (choose one) ──────────────────────────────────────
+#
+# Option A (default): load from a pretrained stroke_rendering_v2 run.
+#   Set pretrained_stroke_rendering_run_dir to the run directory path.
+#   Leave stroke_embedder / stroke_renderer as null.
+#
+# Option B: train from scratch — no pretraining needed.
+#   Leave pretrained_stroke_rendering_run_dir empty and set stroke_embedder
+#   and stroke_renderer configs explicitly (see config/stroke_embedder/ and
+#   config/stroke_renderer/ for available options and hyperparameters).
+#
 pretrained_stroke_rendering_run_dir: ""
 pretrained_checkpoint: "final"
+
+# From-scratch stroke model configs (null = use pretrained path above).
+stroke_embedder: null
+stroke_renderer: null
 
 training:
   epochs: 200

@@ -26,6 +26,7 @@ from src.strokes_v2 import (
     ImageEmbedder,
     StrokeDataset,
     StrokeEmbedder,
+    build_stroke_embedder,
     get_image_embedder_class,
     vae_decode,
 )
@@ -222,6 +223,92 @@ def setup_new_models(
     )
     return image_embedder, example_learner, renderer
 
+
+LATENT_CHANNELS = 4  # VAE latent always has 4 channels
+
+
+def setup_stroke_models_from_scratch(
+    cfg: ExampleLearningV2Config,
+    stroke_datasets: list[StrokeDataset],
+    logger: logging.Logger,
+    device: torch.device,
+) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
+    """Build all four models from config, with no pretrained weights.
+
+    Unlike the pretrained path there is no weight surgery: the renderer is
+    instantiated directly with ``cond_dim`` set so its AdaLN pathway is
+    live from the very first gradient step.
+
+    Injected fields (not required in the user-facing config dicts):
+      stroke_embedder : num_stroke_params  — from first stroke dataset's num_params
+      stroke_renderer : embedding_dim, image_size, image_channels,
+                        num_stroke_tokens, cond_dim
+    """
+    # Use the first stroke dataset to resolve dataset-level hyperparameters.
+    # All stroke datasets share the same image_size within an experiment.
+    ref_ds = stroke_datasets[0]
+    num_stroke_params = ref_ds.num_params
+    renderer_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
+
+    cond_dim = cfg.example_learner["cond_dim"]
+
+    assert cfg.stroke_embedder is not None and cfg.stroke_renderer is not None
+
+    # ── Stroke embedder ──
+    stroke_emb = build_stroke_embedder(
+        {**cfg.stroke_embedder, "num_stroke_params": num_stroke_params}
+    ).to(device)
+
+    # ── Image embedder ──
+    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
+    image_emb = embedder_cls(embedder_config_cls(**cfg.image_embedder)).to(device)
+
+    stroke_dim = stroke_emb.embedding_dim()
+    image_dim  = image_emb.config.embedding_dim
+    hidden_dim = cfg.example_learner["hidden_size"]
+    if not (stroke_dim == image_dim == hidden_dim):
+        raise ValueError(
+            f"Embedding dimension mismatch: "
+            f"stroke_embedder.embedding_dim()={stroke_dim}, "
+            f"image_embedder.embedding_dim={image_dim}, "
+            f"example_learner.hidden_size={hidden_dim}. "
+            f"All three must be equal."
+        )
+    if stroke_emb.num_tokens() > 1 and cfg.max_num_params != stroke_emb.num_tokens():
+        raise ValueError(
+            f"max_num_params={cfg.max_num_params} must equal "
+            f"stroke_embedder.num_tokens()={stroke_emb.num_tokens()} "
+            f"for multi-token embedder '{type(stroke_emb).__name__}'."
+        )
+
+    # ── Example learner ──
+    learner = build_example_learner(
+        {**cfg.example_learner, "num_examples": cfg.num_examples}
+    ).to(device)
+
+    # ── Renderer (conditioned from the start via cond_dim) ──
+    renderer = build_stroke_renderer(
+        {
+            **cfg.stroke_renderer,
+            "embedding_dim": stroke_emb.embedding_dim(),
+            "image_size": renderer_image_size,
+            "image_channels": LATENT_CHANNELS,
+            "num_stroke_tokens": stroke_emb.num_tokens(),
+            "cond_dim": cond_dim,
+        }
+    ).to(device)
+
+    se_p   = sum(p.numel() for p in stroke_emb.parameters())
+    ie_p   = sum(p.numel() for p in image_emb.parameters())
+    el_p   = sum(p.numel() for p in learner.parameters())
+    rend_p = sum(p.numel() for p in renderer.parameters())
+    logger.info(
+        f"[from-scratch] StrokeEmbedder ({type(stroke_emb).__name__}): {se_p:,} | "
+        f"ImageEmbedder ({type(image_emb).__name__}): {ie_p:,} | "
+        f"ExampleLearner ({type(learner).__name__}): {el_p:,} | "
+        f"Renderer ({type(renderer).__name__}, cond_dim={cond_dim}): {rend_p:,}"
+    )
+    return stroke_emb, image_emb, learner, renderer
 
 
 # ---------------------------------------------------------------------------

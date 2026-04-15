@@ -39,6 +39,7 @@ from .setup import (
     save_checkpoint,
     setup_datasets,
     setup_new_models,
+    setup_stroke_models_from_scratch,
     setup_unseen_loader,
 )
 from src.stroke_rendering_v2.model import StrokeRenderer
@@ -215,12 +216,26 @@ class ExampleLearningV2Run:
         dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
         unseen_loader = setup_unseen_loader(cfg, log, device)
 
-        stroke_embedder, pretrained_renderer = load_pretrained_stroke_models(cfg, device, log)
-        stroke_embedder = stroke_embedder.to(device)
+        if cfg.from_scratch:
+            log.info("Training from scratch — building all stroke models from config.")
+            # Pass the stroke datasets so the builder can infer num_stroke_params /
+            # image_size without requiring them in the user-facing config dicts.
+            stroke_embedder, image_embedder, example_learner, renderer = (
+                setup_stroke_models_from_scratch(
+                    cfg, dataset.config.stroke_datasets, log, device
+                )
+            )
+        else:
+            log.info(
+                f"Loading pretrained stroke models from "
+                f"'{cfg.pretrained_stroke_rendering_run_dir}'."
+            )
+            stroke_embedder, pretrained_renderer = load_pretrained_stroke_models(cfg, device, log)
+            stroke_embedder = stroke_embedder.to(device)
 
-        image_embedder, example_learner, renderer = setup_new_models(
-            cfg, pretrained_renderer, log, device, stroke_embedder
-        )
+            image_embedder, example_learner, renderer = setup_new_models(
+                cfg, pretrained_renderer, log, device, stroke_embedder
+            )
 
         vae = _load_vae(cfg, device, log)
         optimizer, scheduler = make_optimizer_scheduler(

@@ -86,11 +86,22 @@ class ExampleLearningV2Config(BaseModel):
     # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
     vae_model_id: str = "stabilityai/sd-vae-ft-mse"
 
-    # Pretrained stroke_rendering_v2 run to load the stroke embedder and renderer from.
-    pretrained_stroke_rendering_run_dir: str
+    # ── Pretrained stroke models (mutually exclusive with from-scratch below) ──
+    # When non-empty, the stroke embedder and renderer are loaded from this
+    # stroke_rendering_v2 checkpoint and the renderer is adapted for conditioning
+    # via weight surgery.
+    pretrained_stroke_rendering_run_dir: str = ""
     pretrained_checkpoint: str = "final"
 
-    # Configs for the two freshly initialised models.
+    # ── From-scratch stroke models (used when pretrained_stroke_rendering_run_dir
+    #    is empty) ──
+    # Both must be provided together.  They follow the same config-dict conventions
+    # as stroke_rendering_v2 (type + hyperparameters; injected fields such as
+    # embedding_dim, image_size, and cond_dim are filled in automatically).
+    stroke_embedder: dict | None = None
+    stroke_renderer: dict | None = None
+
+    # Configs for the freshly initialised models (always required).
     image_embedder: dict
     example_learner: dict
 
@@ -121,4 +132,26 @@ class ExampleLearningV2Config(BaseModel):
                 f"example_learner.num_examples ({el_num}) must match "
                 f"top-level num_examples ({self.num_examples})."
             )
+
+        # Exactly one of the two stroke-model paths must be configured.
+        using_pretrained = bool(self.pretrained_stroke_rendering_run_dir)
+        using_scratch = self.stroke_embedder is not None or self.stroke_renderer is not None
+        if using_pretrained and using_scratch:
+            raise ValueError(
+                "Cannot specify both 'pretrained_stroke_rendering_run_dir' and "
+                "'stroke_embedder'/'stroke_renderer'.  Use one or the other."
+            )
+        if not using_pretrained:
+            if self.stroke_embedder is None or self.stroke_renderer is None:
+                raise ValueError(
+                    "When 'pretrained_stroke_rendering_run_dir' is empty you must "
+                    "provide both 'stroke_embedder' and 'stroke_renderer' configs "
+                    "for from-scratch training."
+                )
+
         return self
+
+    @property
+    def from_scratch(self) -> bool:
+        """True when training stroke models from scratch (no pretrained renderer)."""
+        return not bool(self.pretrained_stroke_rendering_run_dir)
