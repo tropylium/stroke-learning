@@ -69,6 +69,7 @@ def main(hydra_cfg: DictConfig) -> None:
         run_dir=run_dir,
         logger=logger,
         batch_size=per_process_batch_size,
+        seed_hash=accelerator.process_index,
     )
 
     # Save config only once (filesystem write — main process only).

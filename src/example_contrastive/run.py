@@ -116,15 +116,19 @@ class ContrastiveRun:
         run_dir: Path,
         logger: logging.Logger | None = None,
         batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ContrastiveRun":
         """Start a fresh run from a config.
 
         run_dir must already exist — create it with setup_run_dir() and
         call setup_logging(run_dir) before constructing the run.
+
+        seed_hash should be set to accelerator.process_index in multi-GPU
+        runs so each process generates distinct dataset samples.
         """
         log = logger or _NULL_LOGGER
         log.info(f"Run directory: {run_dir}")
-        return cls._init(cfg, device, run_dir, log, batch_size=batch_size)
+        return cls._init(cfg, device, run_dir, log, batch_size=batch_size, seed_hash=seed_hash)
 
     @classmethod
     def from_checkpoint(
@@ -206,9 +210,10 @@ class ContrastiveRun:
         run_dir: Path,
         log: logging.Logger,
         batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ContrastiveRun":
         """Shared construction body used by new()."""
-        dataset, train_loader, test_loader = setup_datasets(cfg, log, device, batch_size=batch_size)
+        dataset, train_loader, test_loader = setup_datasets(cfg, log, device, batch_size=batch_size, seed_hash=seed_hash)
         unseen_dataset, unseen_loader = setup_unseen_loader(cfg, log, device, batch_size=batch_size)
 
         stroke_embedder, image_embedder, example_learner = setup_models(

@@ -40,8 +40,13 @@ def setup_datasets(
     logger: logging.Logger,
     device: torch.device,
     batch_size: int | None = None,
+    seed_hash: int | None = None,
 ) -> tuple[ContrastiveDataset, DataLoader, DataLoader]:
-    """Load stroke datasets and build separate train/test ContrastiveDataLoaders."""
+    """Load stroke datasets and build separate train/test ContrastiveDataLoaders.
+
+    seed_hash should be set to accelerator.process_index in multi-GPU runs so
+    that each process generates distinct data for the same item indices.
+    """
     stroke_datasets = [
         StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
         for d in cfg.stroke_dataset_dirs
@@ -76,6 +81,7 @@ def setup_datasets(
             stroke_ranges=train_ranges,
         ),
         logger=logger,
+        seed_hash=seed_hash,
     )
     test_dataset = ContrastiveDataset(
         ContrastiveDatasetConfig(
@@ -85,6 +91,7 @@ def setup_datasets(
             stroke_ranges=test_ranges,
         ),
         logger=logger,
+        seed_hash=seed_hash,
     )
 
     bs = batch_size if batch_size is not None else cfg.training.batch_size

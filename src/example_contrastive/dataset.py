@@ -110,9 +110,15 @@ class ContrastiveDataset(Dataset):
         config: ContrastiveDatasetConfig,
         logger: logging.Logger,
         epoch: int = 0,
+        seed_hash: int | None = None,
     ):
         self.config = config
         self.epoch = epoch
+        self.effective_seed = (
+            config.seed
+            if seed_hash is None
+            else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
+        )
 
         for i, ds in enumerate(config.stroke_datasets):
             if not ds.has_latents:
@@ -181,7 +187,7 @@ class ContrastiveDataset(Dataset):
                     aug_cfg,
                     rng=torch.Generator(device="cpu").manual_seed(
                         (
-                            self.config.seed
+                            self.effective_seed
                             + (aug_idx + 1) * 1_000_003
                             + i
                             + epoch * self.config.length
@@ -215,7 +221,7 @@ class ContrastiveDataset(Dataset):
             view_b_params:  (num_examples, max_num_params, 4)
         """
         if seed is None:
-            seed = (self.config.seed + stroke_idx) & 0xFFFFFFFF
+            seed = (self.effective_seed + stroke_idx) & 0xFFFFFFFF
         rng = torch.Generator(device="cpu").manual_seed(seed)
 
         ds = self.config.stroke_datasets[stroke_idx]
@@ -257,7 +263,7 @@ class ContrastiveDataset(Dataset):
             view_b_params:  (num_examples, max_num_params, 4)
         """
         rng = torch.Generator(device="cpu").manual_seed(
-            self.config.seed + index + self.epoch * self.config.length
+            self.effective_seed + index + self.epoch * self.config.length
         )
 
         # Pick a stroke dataset for this sample (weighted or uniform).
