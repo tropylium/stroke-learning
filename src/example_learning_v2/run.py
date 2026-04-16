@@ -234,7 +234,8 @@ class ExampleLearningV2Run:
             stroke_embedder = stroke_embedder.to(device)
 
             image_embedder, example_learner, renderer = setup_new_models(
-                cfg, pretrained_renderer, log, device, stroke_embedder
+                cfg, pretrained_renderer, log, device, stroke_embedder,
+                dataset.config.stroke_datasets,
             )
 
         vae = _load_vae(cfg, device, log)

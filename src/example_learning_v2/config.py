@@ -62,7 +62,7 @@ class ExampleLearningV2Config(BaseModel):
     unseen_stroke_dataset_dirs: list[str] = []
 
     # Number of support examples shown to the ExampleLearner per data point.
-    # Must match example_learner.num_examples.
+    # Propagated automatically to example_learner.num_examples.
     num_examples: int
 
     # Number of query strokes the renderer must predict per data point.
@@ -70,14 +70,22 @@ class ExampleLearningV2Config(BaseModel):
     num_query: int
 
     # Maximum number of stroke parameters across all loaded stroke types.
-    # All param tensors in the dataset are transformed by the augment pipeline.
+    # Propagated to: pad augment max_length, permute augment length,
+    # and (from-scratch only) stroke_embedder.max_tokens.
     max_num_params: int
+
+    # Global embedding dimension shared by all models.
+    # Propagated to: image_embedder.embedding_dim, example_learner.hidden_size,
+    # example_learner.cond_dim, and (from-scratch only) stroke_embedder.proj_dim
+    # and stroke_renderer.hidden_size.
+    embedding_dim: int = 384
 
     # Augmentation pipeline applied to stroke param tensors in the dataset.
     # Each entry is a plain augment config dict, e.g.:
-    #   {type: pad, max_length: 4}
-    #   {type: permute, length: 4}   ← random permutation fixed per item
-    # Augments are applied in the listed order.
+    #   {type: pad}
+    #   {type: permute}
+    # max_length / length are set automatically from max_num_params — no need
+    # to specify them manually.
     augments: list[dict] = []
 
     # Seed for the ExampleLearningV2Dataset RNG.
@@ -102,6 +110,8 @@ class ExampleLearningV2Config(BaseModel):
     stroke_renderer: dict | None = None
 
     # Configs for the freshly initialised models (always required).
+    # Note: embedding_dim, num_examples, cond_dim, hidden_size are propagated
+    # automatically from the global fields above; you do not need to repeat them.
     image_embedder: dict
     example_learner: dict
 
@@ -128,16 +138,27 @@ class ExampleLearningV2Config(BaseModel):
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
         if self.num_query < 1:
             raise ValueError(f"num_query must be >= 1, got {self.num_query}")
-        el_num = self.example_learner.get("num_examples")
-        if el_num is not None and el_num != self.num_examples:
-            raise ValueError(
-                f"example_learner.num_examples ({el_num}) must match "
-                f"top-level num_examples ({self.num_examples})."
-            )
 
-        # Exactly one of the two stroke-model paths must be configured.
+        # ── Propagate global fields to sub-configs ──────────────────────────
+        # image_embedder
+        self.image_embedder["embedding_dim"] = self.embedding_dim
+
+        # example_learner
+        self.example_learner["num_examples"] = self.num_examples
+        self.example_learner["hidden_size"]  = self.embedding_dim
+        self.example_learner["cond_dim"]     = self.embedding_dim
+
+        # augments: set lengths from max_num_params
+        for aug in self.augments:
+            if aug.get("type") == "pad":
+                aug["max_length"] = self.max_num_params
+            elif aug.get("type") == "permute":
+                aug["length"] = self.max_num_params
+
+        # from-scratch only: propagate into stroke_embedder / stroke_renderer
         using_pretrained = bool(self.pretrained_stroke_rendering_run_dir)
         using_scratch = self.stroke_embedder is not None or self.stroke_renderer is not None
+
         if using_pretrained and using_scratch:
             raise ValueError(
                 "Cannot specify both 'pretrained_stroke_rendering_run_dir' and "
@@ -150,6 +171,9 @@ class ExampleLearningV2Config(BaseModel):
                     "provide both 'stroke_embedder' and 'stroke_renderer' configs "
                     "for from-scratch training."
                 )
+            self.stroke_embedder["proj_dim"]   = self.embedding_dim
+            self.stroke_embedder["max_tokens"] = self.max_num_params
+            self.stroke_renderer["hidden_size"] = self.embedding_dim
 
         return self
 

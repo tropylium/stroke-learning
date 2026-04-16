@@ -22,7 +22,8 @@ stroke_dataset_dirs: []
 unseen_strokes: []
 unseen_stroke_dataset_dirs: []
 
-# Must match example_learner.num_examples.
+# Number of support examples shown to the ExampleLearner per data point.
+# Propagated automatically to example_learner.num_examples.
 num_examples: 5
 
 # Number of query strokes predicted per data point. Higher values force
@@ -30,17 +31,22 @@ num_examples: 5
 num_query: 1
 
 # Maximum stroke parameter count across all loaded stroke types (padding target).
-# Must equal the pretrained stroke embedder's num_stroke_params.
+# Propagated automatically to: pad augment max_length, permute augment length,
+# and (from-scratch only) stroke_embedder.max_tokens.
 max_num_params: 4
+
+# Global embedding dimension shared by all models.
+# Propagated automatically to: image_embedder.embedding_dim,
+# example_learner.hidden_size, example_learner.cond_dim, and (from-scratch only)
+# stroke_embedder.proj_dim and stroke_renderer.hidden_size.
+embedding_dim: 384
 
 # Augmentation pipeline applied to stroke param tensors.  Augments are applied
 # in the listed order.  Pad must come before Permute (Permute requires fixed
-# length).  Permute with 'length' generates a random permutation fixed per item.
+# length).  max_length / length are set automatically from max_num_params.
 augments:
   - type: pad
-    max_length: 4   # keep in sync with max_num_params
   - type: permute
-    length: 4
 
 # Seed for the dataset RNG.
 dataset_seed: 42

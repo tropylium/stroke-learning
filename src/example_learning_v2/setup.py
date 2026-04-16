@@ -137,6 +137,9 @@ def setup_unseen_loader(
 # Model setup
 # ---------------------------------------------------------------------------
 
+LATENT_CHANNELS = 4  # VAE latent always has 4 channels
+
+
 def load_pretrained_stroke_models(
     cfg: ExampleLearningV2Config,
     device: torch.device,
@@ -168,13 +171,20 @@ def setup_new_models(
     logger: logging.Logger,
     device: torch.device,
     stroke_embedder: StrokeEmbedder,
+    stroke_datasets: list[StrokeDataset],
 ) -> tuple[ImageEmbedder, ExampleLearner, StrokeRenderer]:
     """Build image embedder and example learner; adapt renderer to conditioned form."""
     cond_dim = cfg.example_learner["cond_dim"]
 
-    # Image embedder
+    # Image embedder — inject dataset-derived spatial dimensions
+    ref_ds = stroke_datasets[0]
+    image_embedder_cfg = {
+        **cfg.image_embedder,
+        "image_size":     ref_ds.config.image_size // 8,
+        "image_channels": LATENT_CHANNELS,
+    }
     embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
-    image_embedder = embedder_cls(embedder_config_cls(**cfg.image_embedder)).to(device)
+    image_embedder = embedder_cls(embedder_config_cls(**image_embedder_cfg)).to(device)
 
     # Validate embedding dimension consistency: stroke embedder, image embedder, and
     # example learner hidden_size must all agree so tokens can be concatenated directly.
@@ -222,9 +232,6 @@ def setup_new_models(
         f"Conditioned renderer ({type(renderer).__name__}): {rend_params:,} params"
     )
     return image_embedder, example_learner, renderer
-
-
-LATENT_CHANNELS = 4  # VAE latent always has 4 channels
 
 
 def setup_stroke_models_from_scratch(
