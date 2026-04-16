@@ -1,8 +1,10 @@
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Generic, Type, TypeVar, get_args
 
 import torch
 import torch.nn as nn
+import yaml
 from pydantic import BaseModel
 
 
@@ -42,6 +44,45 @@ class StrokeEmbedder(nn.Module, ABC, Generic[CFG]):
             (B, num_tokens, embedding_dim) — token sequence per stroke
         """
         raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Checkpoint I/O
+    # ------------------------------------------------------------------
+
+    def save(self, directory: Path) -> None:
+        """Save this model to a directory as config.yaml + weights.pt.
+
+        The directory is created if it does not exist.  config.yaml contains
+        the fully-populated Pydantic config (all fields, including injected
+        ones), making the checkpoint self-describing without needing Python.
+        weights.pt contains only the state dict.
+        """
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / "config.yaml", "w") as f:
+            yaml.dump(self.config.model_dump(), f)
+        torch.save(self.state_dict(), directory / "weights.pt")
+
+    @classmethod
+    def load(
+        cls,
+        directory: Path,
+        device: torch.device | None = None,
+    ) -> "StrokeEmbedder":
+        """Load a StrokeEmbedder from a directory written by save().
+
+        Reads config.yaml to reconstruct the correct subclass via the
+        registry, then loads weights.pt into the model.
+        """
+        directory = Path(directory)
+        device = device or torch.device("cpu")
+        with open(directory / "config.yaml") as f:
+            config_dict = yaml.safe_load(f)
+        model = build_stroke_embedder(config_dict)
+        model.load_state_dict(
+            torch.load(directory / "weights.pt", map_location=device, weights_only=True)
+        )
+        return model.to(device).eval()
 
 
 # ---------------------------------------------------------------------------
