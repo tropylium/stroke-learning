@@ -33,6 +33,8 @@ from src.strokes_v2 import (
 
 from .config import ExampleLearningV2Config
 
+LATENT_CHANNELS = 4  # VAE latent always has 4 channels
+
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -68,12 +70,14 @@ def setup_datasets(
             f"(of {len(ds)} total, fraction={frac})"
         )
 
+    weights = cfg.stroke_weights if cfg.stroke_weights else None
     common = dict(
         stroke_datasets=stroke_datasets,
         num_examples=cfg.num_examples,
         num_query=cfg.num_query,
         max_num_params=cfg.max_num_params,
         augments=cfg.augments,
+        stroke_weights=weights,
     )
     train_dataset = ExampleLearningV2Dataset(
         ExampleLearningV2DatasetConfig(
@@ -120,6 +124,7 @@ def setup_unseen_loader(
         StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
         for d in cfg.unseen_stroke_dataset_dirs
     ]
+    unseen_weights = cfg.unseen_stroke_weights if cfg.unseen_stroke_weights else None
     dataset_cfg = ExampleLearningV2DatasetConfig(
         stroke_datasets=unseen_stroke_datasets,
         num_examples=cfg.num_examples,
@@ -128,6 +133,7 @@ def setup_unseen_loader(
         length=cfg.training.test_size,
         seed=cfg.dataset_seed,
         augments=cfg.augments,
+        stroke_weights=unseen_weights,
     )
     unseen_dataset = ExampleLearningV2Dataset(dataset_cfg, logger=logger)
     return DataLoader(unseen_dataset, batch_size=cfg.training.batch_size)
@@ -137,183 +143,145 @@ def setup_unseen_loader(
 # Model setup
 # ---------------------------------------------------------------------------
 
-LATENT_CHANNELS = 4  # VAE latent always has 4 channels
+def _check(errors: list[str], condition: bool, msg: str) -> None:
+    if not condition:
+        errors.append(msg)
 
 
-def load_pretrained_stroke_models(
+def _setup_stroke_embedder(
     cfg: ExampleLearningV2Config,
+    ref_ds: StrokeDataset,
     device: torch.device,
-    logger: logging.Logger,
-) -> tuple[StrokeEmbedder, StrokeRenderer]:
-    """Load stroke embedder and renderer from a pretrained stroke_rendering_v2 run."""
-    from src.stroke_rendering_v2.run import StrokeRenderingV2Run
-
-    run_dir = Path(cfg.pretrained_stroke_rendering_run_dir)
-    logger.info(
-        f"Loading pretrained stroke models from {run_dir} "
-        f"(checkpoint: '{cfg.pretrained_checkpoint}')..."
-    )
-    embedder, renderer = StrokeRenderingV2Run.load_models(
-        run_dir, cfg.pretrained_checkpoint, device
-    )
-    logger.info(
-        f"Loaded StrokeEmbedder ({type(embedder).__name__}): "
-        f"{sum(p.numel() for p in embedder.parameters()):,} params | "
-        f"StrokeRenderer ({type(renderer).__name__}): "
-        f"{sum(p.numel() for p in renderer.parameters()):,} params"
-    )
-    return embedder, renderer
+) -> StrokeEmbedder:
+    if cfg.stroke_embedder_checkpoint is not None:
+        embedder = StrokeEmbedder.load(Path(cfg.stroke_embedder_checkpoint), device=device)
+        errors: list[str] = []
+        _check(errors, embedder.embedding_dim() == cfg.embedding_dim,
+               f"  embedding_dim={embedder.embedding_dim()} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, embedder.num_tokens() == cfg.max_num_params,
+               f"  num_tokens={embedder.num_tokens()} != cfg.max_num_params={cfg.max_num_params}")
+        if errors:
+            raise ValueError("stroke_embedder_checkpoint mismatch:\n" + "\n".join(errors))
+        return embedder
+    return build_stroke_embedder(
+        {**cfg.stroke_embedder, "num_stroke_params": ref_ds.num_params}
+    ).to(device)
 
 
-def setup_new_models(
+def _setup_image_embedder(
     cfg: ExampleLearningV2Config,
-    pretrained_renderer: StrokeRenderer,
-    logger: logging.Logger,
+    ref_ds: StrokeDataset,
     device: torch.device,
-    stroke_embedder: StrokeEmbedder,
-    stroke_datasets: list[StrokeDataset],
-) -> tuple[ImageEmbedder, ExampleLearner, StrokeRenderer]:
-    """Build image embedder and example learner; adapt renderer to conditioned form."""
-    cond_dim = cfg.example_learner["cond_dim"]
-
-    # Image embedder — inject dataset-derived spatial dimensions
-    ref_ds = stroke_datasets[0]
-    image_embedder_cfg = {
+) -> ImageEmbedder:
+    if cfg.image_embedder_checkpoint is not None:
+        embedder = ImageEmbedder.load(Path(cfg.image_embedder_checkpoint), device=device)
+        expected_size = ref_ds.config.image_size // 8
+        errors: list[str] = []
+        _check(errors, embedder.config.embedding_dim == cfg.embedding_dim,
+               f"  embedding_dim={embedder.config.embedding_dim} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, embedder.config.image_size == expected_size,
+               f"  image_size={embedder.config.image_size} != dataset latent size={expected_size}")
+        _check(errors, embedder.config.image_channels == LATENT_CHANNELS,
+               f"  image_channels={embedder.config.image_channels} != LATENT_CHANNELS={LATENT_CHANNELS}")
+        if errors:
+            raise ValueError("image_embedder_checkpoint mismatch:\n" + "\n".join(errors))
+        return embedder
+    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
+    return embedder_cls(embedder_config_cls(**{
         **cfg.image_embedder,
         "image_size":     ref_ds.config.image_size // 8,
         "image_channels": LATENT_CHANNELS,
-    }
-    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
-    image_embedder = embedder_cls(embedder_config_cls(**image_embedder_cfg)).to(device)
-
-    # Validate embedding dimension consistency: stroke embedder, image embedder, and
-    # example learner hidden_size must all agree so tokens can be concatenated directly.
-    stroke_dim = stroke_embedder.embedding_dim()
-    image_dim  = image_embedder.config.embedding_dim
-    hidden_dim = cfg.example_learner["hidden_size"]
-    if not (stroke_dim == image_dim == hidden_dim):
-        raise ValueError(
-            f"Embedding dimension mismatch: "
-            f"stroke_embedder.embedding_dim()={stroke_dim}, "
-            f"image_embedder.embedding_dim={image_dim}, "
-            f"example_learner.hidden_size={hidden_dim}. "
-            f"All three must be equal."
-        )
-
-    # For multi-token stroke embedders, the dataset pads params to max_num_params
-    # before they reach the embedder. Validate that max_num_params matches the
-    # embedder's expected sequence length so there's no silent shape mismatch.
-    if stroke_embedder.num_tokens() > 1 and cfg.max_num_params != stroke_embedder.num_tokens():
-        raise ValueError(
-            f"max_num_params={cfg.max_num_params} must equal "
-            f"stroke_embedder.num_tokens()={stroke_embedder.num_tokens()} "
-            f"for multi-token embedder '{type(stroke_embedder).__name__}'. "
-            f"The dataset pads stroke params to max_num_params, which must match "
-            f"the embedder's expected sequence length."
-        )
-
-    # Example learner
-    example_learner = build_example_learner({**cfg.example_learner,
-                                             "num_examples": cfg.num_examples}).to(device)
-
-    # Conditioned renderer via weight surgery on pretrained weights
-    renderer = type(pretrained_renderer).from_unconditioned(
-        config=pretrained_renderer.config,
-        cond_dim=cond_dim,
-        state_dict=pretrained_renderer.state_dict(),
-    ).to(device)
-
-    img_params   = sum(p.numel() for p in image_embedder.parameters())
-    el_params    = sum(p.numel() for p in example_learner.parameters())
-    rend_params  = sum(p.numel() for p in renderer.parameters())
-    logger.info(
-        f"ImageEmbedder ({type(image_embedder).__name__}): {img_params:,} params | "
-        f"ExampleLearner ({type(example_learner).__name__}): {el_params:,} params | "
-        f"Conditioned renderer ({type(renderer).__name__}): {rend_params:,} params"
-    )
-    return image_embedder, example_learner, renderer
+    })).to(device)
 
 
-def setup_stroke_models_from_scratch(
+def _setup_example_learner(
+    cfg: ExampleLearningV2Config,
+    device: torch.device,
+) -> ExampleLearner:
+    if cfg.example_learner_checkpoint is not None:
+        learner = ExampleLearner.load(Path(cfg.example_learner_checkpoint), device=device)
+        errors: list[str] = []
+        _check(errors, learner.config.hidden_size == cfg.embedding_dim,
+               f"  hidden_size={learner.config.hidden_size} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, learner.config.cond_dim == cfg.embedding_dim,
+               f"  cond_dim={learner.config.cond_dim} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, learner.config.num_examples == cfg.num_examples,
+               f"  num_examples={learner.config.num_examples} != cfg.num_examples={cfg.num_examples}")
+        if errors:
+            raise ValueError("example_learner_checkpoint mismatch:\n" + "\n".join(errors))
+        return learner
+    return build_example_learner(cfg.example_learner).to(device)
+
+
+def _setup_stroke_renderer(
+    cfg: ExampleLearningV2Config,
+    stroke_emb: StrokeEmbedder,
+    learner: ExampleLearner,
+    ref_ds: StrokeDataset,
+    device: torch.device,
+) -> StrokeRenderer:
+    cond_dim = learner.config.cond_dim
+    if cfg.stroke_renderer_checkpoint is not None:
+        renderer = StrokeRenderer.load(Path(cfg.stroke_renderer_checkpoint), device=device)
+        if renderer.config.cond_dim is None:
+            # Unconditioned checkpoint (stroke_rendering_v2): apply weight surgery.
+            renderer = type(renderer).from_unconditioned(
+                config=renderer.config,
+                cond_dim=cond_dim,
+                state_dict=renderer.state_dict(),
+            )
+        return renderer.to(device)
+    return build_stroke_renderer({
+        **cfg.stroke_renderer,
+        "embedding_dim":    stroke_emb.embedding_dim(),
+        "image_size":       ref_ds.config.image_size // 8,
+        "image_channels":   LATENT_CHANNELS,
+        "num_stroke_tokens": stroke_emb.num_tokens(),
+        "cond_dim":         cond_dim,
+    }).to(device)
+
+
+def setup_models(
     cfg: ExampleLearningV2Config,
     stroke_datasets: list[StrokeDataset],
     logger: logging.Logger,
     device: torch.device,
 ) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
-    """Build all four models from config, with no pretrained weights.
+    """Set up all four models, loading from checkpoints or building from config.
 
-    Unlike the pretrained path there is no weight surgery: the renderer is
-    instantiated directly with ``cond_dim`` set so its AdaLN pathway is
-    live from the very first gradient step.
-
-    Injected fields (not required in the user-facing config dicts):
-      stroke_embedder : num_stroke_params  — from first stroke dataset's num_params
-      stroke_renderer : embedding_dim, image_size, image_channels,
-                        num_stroke_tokens, cond_dim
+    Each model independently uses its ``*_checkpoint`` field when set;
+    otherwise the corresponding config dict is used to build from scratch.
     """
-    # Use the first stroke dataset to resolve dataset-level hyperparameters.
-    # All stroke datasets share the same image_size within an experiment.
     ref_ds = stroke_datasets[0]
-    num_stroke_params = ref_ds.num_params
-    renderer_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
 
-    cond_dim = cfg.example_learner["cond_dim"]
+    stroke_emb  = _setup_stroke_embedder(cfg, ref_ds, device)
+    image_emb   = _setup_image_embedder(cfg, ref_ds, device)
+    learner     = _setup_example_learner(cfg, device)
+    renderer    = _setup_stroke_renderer(cfg, stroke_emb, learner, ref_ds, device)
 
-    assert cfg.stroke_embedder is not None and cfg.stroke_renderer is not None
-
-    # ── Stroke embedder ──
-    stroke_emb = build_stroke_embedder(
-        {**cfg.stroke_embedder, "num_stroke_params": num_stroke_params}
-    ).to(device)
-
-    # ── Image embedder ──
-    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
-    image_emb = embedder_cls(embedder_config_cls(**cfg.image_embedder)).to(device)
-
+    # Cross-model consistency checks
     stroke_dim = stroke_emb.embedding_dim()
     image_dim  = image_emb.config.embedding_dim
-    hidden_dim = cfg.example_learner["hidden_size"]
+    hidden_dim = learner.config.hidden_size
     if not (stroke_dim == image_dim == hidden_dim):
         raise ValueError(
             f"Embedding dimension mismatch: "
-            f"stroke_embedder.embedding_dim()={stroke_dim}, "
-            f"image_embedder.embedding_dim={image_dim}, "
-            f"example_learner.hidden_size={hidden_dim}. "
-            f"All three must be equal."
+            f"stroke_embedder={stroke_dim}, image_embedder={image_dim}, "
+            f"example_learner.hidden_size={hidden_dim}. All three must be equal."
         )
     if stroke_emb.num_tokens() > 1 and cfg.max_num_params != stroke_emb.num_tokens():
         raise ValueError(
             f"max_num_params={cfg.max_num_params} must equal "
-            f"stroke_embedder.num_tokens()={stroke_emb.num_tokens()} "
-            f"for multi-token embedder '{type(stroke_emb).__name__}'."
+            f"stroke_embedder.num_tokens()={stroke_emb.num_tokens()}."
         )
 
-    # ── Example learner ──
-    learner = build_example_learner(
-        {**cfg.example_learner, "num_examples": cfg.num_examples}
-    ).to(device)
-
-    # ── Renderer (conditioned from the start via cond_dim) ──
-    renderer = build_stroke_renderer(
-        {
-            **cfg.stroke_renderer,
-            "embedding_dim": stroke_emb.embedding_dim(),
-            "image_size": renderer_image_size,
-            "image_channels": LATENT_CHANNELS,
-            "num_stroke_tokens": stroke_emb.num_tokens(),
-            "cond_dim": cond_dim,
-        }
-    ).to(device)
-
-    se_p   = sum(p.numel() for p in stroke_emb.parameters())
-    ie_p   = sum(p.numel() for p in image_emb.parameters())
-    el_p   = sum(p.numel() for p in learner.parameters())
-    rend_p = sum(p.numel() for p in renderer.parameters())
+    def _p(m: torch.nn.Module) -> str:
+        return f"{sum(p.numel() for p in m.parameters()):,}"
     logger.info(
-        f"[from-scratch] StrokeEmbedder ({type(stroke_emb).__name__}): {se_p:,} | "
-        f"ImageEmbedder ({type(image_emb).__name__}): {ie_p:,} | "
-        f"ExampleLearner ({type(learner).__name__}): {el_p:,} | "
-        f"Renderer ({type(renderer).__name__}, cond_dim={cond_dim}): {rend_p:,}"
+        f"StrokeEmbedder ({type(stroke_emb).__name__}): {_p(stroke_emb)} | "
+        f"ImageEmbedder ({type(image_emb).__name__}): {_p(image_emb)} | "
+        f"ExampleLearner ({type(learner).__name__}): {_p(learner)} | "
+        f"Renderer ({type(renderer).__name__}): {_p(renderer)}"
     )
     return stroke_emb, image_emb, learner, renderer
 
@@ -552,71 +520,3 @@ def evaluate(
 # Checkpoint
 # ---------------------------------------------------------------------------
 
-def save_checkpoint(
-    run_dir: Path,
-    stroke_embedder: StrokeEmbedder,
-    image_embedder: ImageEmbedder,
-    example_learner: ExampleLearner,
-    renderer: StrokeRenderer,
-    config: dict,
-    epoch: int,
-    test_loss: float,
-    name: str = "final",
-) -> None:
-    """Save all four model state dicts alongside their configs."""
-    run_meta = {"config": config, "epoch": epoch, "test_loss": test_loss}
-    for model_key, model in [
-        ("stroke_embedder", stroke_embedder),
-        ("image_embedder",  image_embedder),
-        ("example_learner", example_learner),
-        ("renderer",        renderer),
-    ]:
-        torch.save(
-            {
-                "state_dict":   model.state_dict(),
-                "model_config": model.config.model_dump(),
-                **run_meta,
-            },
-            run_dir / f"{name}_{model_key}.pt",
-        )
-
-
-def load_checkpoint(
-    run_dir: Path,
-    checkpoint_name: str = "final",
-    device: torch.device = torch.device("cpu"),
-) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
-    """Reconstruct all four models from a saved checkpoint."""
-    from src.strokes_v2.stroke_embedder import build_stroke_embedder
-
-    def _load(key: str) -> dict:
-        return torch.load(
-            run_dir / f"{checkpoint_name}_{key}.pt",
-            map_location=device,
-            weights_only=False,
-        )
-
-    se_ckpt  = _load("stroke_embedder")
-    ie_ckpt  = _load("image_embedder")
-    el_ckpt  = _load("example_learner")
-    rnd_ckpt = _load("renderer")
-
-    stroke_embedder = build_stroke_embedder(se_ckpt["model_config"])
-    stroke_embedder.load_state_dict(se_ckpt["state_dict"])
-    stroke_embedder = stroke_embedder.to(device).eval()
-
-    ie_cfg = ie_ckpt["model_config"]
-    ie_cls, ie_config_cls = get_image_embedder_class(ie_cfg["type"])
-    image_embedder = ie_cls(ie_config_cls(**ie_cfg))
-    image_embedder.load_state_dict(ie_ckpt["state_dict"])
-    image_embedder = image_embedder.to(device).eval()
-
-    example_learner = build_example_learner(el_ckpt["model_config"])
-    example_learner.load_state_dict(el_ckpt["state_dict"])
-    example_learner = example_learner.to(device).eval()
-
-    renderer = build_stroke_renderer(rnd_ckpt["model_config"])
-    renderer.load_state_dict(rnd_ckpt["state_dict"])
-    renderer = renderer.to(device).eval()
-
-    return stroke_embedder, image_embedder, example_learner, renderer

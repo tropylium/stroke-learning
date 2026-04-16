@@ -46,6 +46,10 @@ class ExampleLearningV2DatasetConfig(BaseModel):
     # strokes by seeing them during training.  None means use the full dataset.
     stroke_ranges: list[tuple[int, int]] | None = None
 
+    # Normalised sampling weights, one per stroke dataset. When None, each
+    # dataset is sampled uniformly.  Must sum to 1 (enforce via config validator).
+    stroke_weights: list[float] | None = None
+
     @model_validator(mode="after")
     def _validate(self):
         if self.num_examples < 1:
@@ -64,6 +68,14 @@ class ExampleLearningV2DatasetConfig(BaseModel):
                         f"stroke_ranges[{i}] = ({start}, {end}) is invalid; "
                         f"require 0 <= start < end."
                     )
+        if self.stroke_weights is not None:
+            if len(self.stroke_weights) != len(self.stroke_datasets):
+                raise ValueError(
+                    f"stroke_weights length ({len(self.stroke_weights)}) must match "
+                    f"stroke_datasets length ({len(self.stroke_datasets)})."
+                )
+            if any(w < 0 for w in self.stroke_weights):
+                raise ValueError("stroke_weights must all be non-negative.")
         return self
 
 
@@ -123,15 +135,26 @@ class ExampleLearningV2Dataset(Dataset):
             else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
         )
 
+        # Pre-build weight tensor for stroke type sampling.
+        if config.stroke_weights is not None:
+            self._stroke_weights = torch.tensor(config.stroke_weights, dtype=torch.float32)
+        else:
+            self._stroke_weights = torch.ones(len(config.stroke_datasets), dtype=torch.float32)
+
         # Build augments for the initial epoch.
         self._augments = self._build_augments(epoch)
 
         aug_names = [a["type"] for a in config.augments]
+        weights_str = (
+            f"[{', '.join(f'{w:.2f}' for w in self._stroke_weights.tolist())}]"
+            if config.stroke_weights is not None else "uniform"
+        )
         logger.info(
             f"ExampleLearningV2Dataset ready: {config.length} data points, "
             f"{config.num_examples} examples + {config.num_query} queries per point, "
             f"max_num_params={config.max_num_params}, "
             f"{len(config.stroke_datasets)} stroke type(s), "
+            f"weights={weights_str}, "
             f"augments={aug_names}"
         )
 
@@ -183,9 +206,9 @@ class ExampleLearningV2Dataset(Dataset):
             self.effective_seed + index + self.epoch * self.config.length
         )
 
-        # Pick a stroke dataset for this sample.
+        # Pick a stroke dataset for this sample (weighted or uniform).
         stroke_idx = int(
-            torch.randint(len(self.config.stroke_datasets), (1,), generator=rng).item()
+            torch.multinomial(self._stroke_weights, 1, generator=rng).item()
         )
         ds = self.config.stroke_datasets[stroke_idx]
 

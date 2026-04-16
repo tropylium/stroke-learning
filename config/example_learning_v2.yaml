@@ -12,6 +12,11 @@ name: ""
 # Equivalent to listing the full path in stroke_dataset_dirs.
 strokes: []
 
+# Optional sampling weights, one per entry in the final combined stroke list
+# (shorthand strokes first, then stroke_dataset_dirs entries).  Any positive
+# values; automatically normalised to sum to 1.  Omit for uniform sampling.
+strokes_ratio: []
+
 # Full dataset directory paths — use when the dataset lives outside strokes/.
 # At least one of strokes / stroke_dataset_dirs must be non-empty.
 stroke_dataset_dirs: []
@@ -20,6 +25,7 @@ stroke_dataset_dirs: []
 # When non-empty, a separate evaluation is run during training to measure
 # out-of-distribution generalisation.  Uses test_size samples.
 unseen_strokes: []
+unseen_strokes_ratio: []
 unseen_stroke_dataset_dirs: []
 
 # Number of support examples shown to the ExampleLearner per data point.
@@ -54,23 +60,30 @@ dataset_seed: 42
 # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
-# ── Stroke model source (choose one) ──────────────────────────────────────
-#
-# Option A (default): load from a pretrained stroke_rendering_v2 run.
-#   Set pretrained_stroke_rendering_run_dir to the run directory path.
-#   Leave stroke_embedder / stroke_renderer as null.
-#
-# Option B: train from scratch — no pretraining needed.
-#   Leave pretrained_stroke_rendering_run_dir empty and set stroke_embedder
-#   and stroke_renderer configs explicitly (see config/stroke_embedder/ and
-#   config/stroke_renderer/ for available options and hyperparameters).
-#
-pretrained_stroke_rendering_run_dir: ""
-pretrained_checkpoint: "final"
+# ── Model configs (from-scratch defaults) ──────────────────────────────────
+# These dicts are used when the corresponding *_checkpoint field is null.
+# image_embedder and example_learner are set via the Hydra defaults list above.
+stroke_embedder:
+  type: param_token
+  num_freqs: 4
+stroke_renderer:
+  type: dit_renderer
+  num_layers: 4
+  num_heads: 6
+  patch_size: 4
+  pos_embed_type: sincos
+  dropout: 0.1
 
-# From-scratch stroke model configs (null = use pretrained path above).
-stroke_embedder: null
-stroke_renderer: null
+# ── Pretrained checkpoints (optional) ──────────────────────────────────────
+# Set any of these to a model directory path to load pretrained weights
+# instead of building from scratch.  All four are independent.
+# stroke_renderer_checkpoint supports both conditioned (example_learning_v2)
+# and unconditioned (stroke_rendering_v2) checkpoints — weight surgery is
+# applied automatically when needed.
+stroke_embedder_checkpoint: null
+stroke_renderer_checkpoint: null
+image_embedder_checkpoint: null
+example_learner_checkpoint: null
 
 training:
   epochs: 200

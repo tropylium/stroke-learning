@@ -3,6 +3,20 @@ from typing import Literal
 from pydantic import BaseModel, model_validator
 
 
+def _normalise_ratio(ratio: list[float], n: int, field: str) -> list[float]:
+    """Normalise a ratio list to sum to 1, or return [] for uniform sampling."""
+    if not ratio:
+        return []
+    if len(ratio) != n:
+        raise ValueError(f"{field} has {len(ratio)} entries but expects {n}.")
+    if any(r < 0 for r in ratio):
+        raise ValueError(f"{field} must contain only non-negative values.")
+    total = sum(ratio)
+    if total == 0:
+        raise ValueError(f"{field} must not sum to zero.")
+    return [r / total for r in ratio]
+
+
 class TrainingConfig(BaseModel):
     model_config = {"extra": "ignore"}
 
@@ -50,16 +64,26 @@ class ExampleLearningV2Config(BaseModel):
     # directory.  Equivalent to listing the full path in stroke_dataset_dirs.
     strokes: list[str] = []
 
+    # Optional sampling weights, one per entry in the final combined stroke list
+    # (shorthand strokes first, then stroke_dataset_dirs).  Any positive values;
+    # automatically normalised to sum to 1.  Defaults to uniform if omitted.
+    strokes_ratio: list[float] = []
+
     # Full paths to stroke dataset directories (each must contain config.yaml,
     # params.pt, images.npz, and latents.npz).  Combined with resolved strokes
     # entries; at least one of strokes / stroke_dataset_dirs must be non-empty.
     stroke_dataset_dirs: list[str] = []
 
+    # Resolved at validation time — do not set manually.
+    stroke_weights: list[float] = []
+
     # Unseen stroke evaluation (optional).  Same shorthand/full-path conventions
     # as above.  When non-empty, a separate evaluation is run on these strokes
     # during training to measure out-of-distribution generalisation.
     unseen_strokes: list[str] = []
+    unseen_strokes_ratio: list[float] = []
     unseen_stroke_dataset_dirs: list[str] = []
+    unseen_stroke_weights: list[float] = []
 
     # Number of support examples shown to the ExampleLearner per data point.
     # Propagated automatically to example_learner.num_examples.
@@ -94,26 +118,27 @@ class ExampleLearningV2Config(BaseModel):
     # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
     vae_model_id: str = "stabilityai/sd-vae-ft-mse"
 
-    # ── Pretrained stroke models (mutually exclusive with from-scratch below) ──
-    # When non-empty, the stroke embedder and renderer are loaded from this
-    # stroke_rendering_v2 checkpoint and the renderer is adapted for conditioning
-    # via weight surgery.
-    pretrained_stroke_rendering_run_dir: str = ""
-    pretrained_checkpoint: str = "final"
-
-    # ── From-scratch stroke models (used when pretrained_stroke_rendering_run_dir
-    #    is empty) ──
-    # Both must be provided together.  They follow the same config-dict conventions
-    # as stroke_rendering_v2 (type + hyperparameters; injected fields such as
-    # embedding_dim, image_size, and cond_dim are filled in automatically).
-    stroke_embedder: dict | None = None
-    stroke_renderer: dict | None = None
-
-    # Configs for the freshly initialised models (always required).
-    # Note: embedding_dim, num_examples, cond_dim, hidden_size are propagated
-    # automatically from the global fields above; you do not need to repeat them.
+    # ── Model configs (from-scratch) ───────────────────────────────────────────
+    # Plain config dicts used when the corresponding _checkpoint field is null.
+    # Relevant fields (proj_dim, max_tokens, hidden_size, etc.) are propagated
+    # automatically from the global fields above.
+    # image_size and image_channels are injected at setup time from the dataset.
+    stroke_embedder: dict
+    stroke_renderer: dict
     image_embedder: dict
     example_learner: dict
+
+    # ── Pretrained model checkpoints (optional) ────────────────────────────────
+    # When set to a model directory path (containing config.yaml + weights.pt),
+    # the model is loaded from that checkpoint instead of being built from the
+    # config dict above.  The loaded model is validated against the global config.
+    # stroke_renderer_checkpoint supports both conditioned (example_learning_v2)
+    # and unconditioned (stroke_rendering_v2) checkpoints — weight surgery is
+    # applied automatically when cond_dim is absent.
+    stroke_embedder_checkpoint: str | None = None
+    stroke_renderer_checkpoint: str | None = None
+    image_embedder_checkpoint: str | None = None
+    example_learner_checkpoint: str | None = None
 
     training: TrainingConfig
     wandb: WandbConfig
@@ -123,7 +148,11 @@ class ExampleLearningV2Config(BaseModel):
         # Resolve shorthand stroke names → full dataset paths and merge.
         resolved = [f"strokes/{s}" for s in self.strokes]
         self.stroke_dataset_dirs = resolved + self.stroke_dataset_dirs
-        self.strokes = []   # consumed — prevent double-resolution on reload
+        self.stroke_weights = _normalise_ratio(
+            self.strokes_ratio, len(self.stroke_dataset_dirs), "strokes_ratio"
+        )
+        self.strokes = []        # consumed — prevent double-resolution on reload
+        self.strokes_ratio = []  # consumed
         if not self.stroke_dataset_dirs:
             raise ValueError(
                 "At least one stroke must be specified via 'strokes' or 'stroke_dataset_dirs'."
@@ -132,7 +161,11 @@ class ExampleLearningV2Config(BaseModel):
         # Resolve unseen shorthand (optional — empty means no unseen evaluation).
         unseen_resolved = [f"strokes/{s}" for s in self.unseen_strokes]
         self.unseen_stroke_dataset_dirs = unseen_resolved + self.unseen_stroke_dataset_dirs
-        self.unseen_strokes = []   # consumed
+        self.unseen_stroke_weights = _normalise_ratio(
+            self.unseen_strokes_ratio, len(self.unseen_stroke_dataset_dirs), "unseen_strokes_ratio"
+        )
+        self.unseen_strokes = []        # consumed
+        self.unseen_strokes_ratio = []  # consumed
 
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
@@ -140,10 +173,8 @@ class ExampleLearningV2Config(BaseModel):
             raise ValueError(f"num_query must be >= 1, got {self.num_query}")
 
         # ── Propagate global fields to sub-configs ──────────────────────────
-        # image_embedder
         self.image_embedder["embedding_dim"] = self.embedding_dim
 
-        # example_learner
         self.example_learner["num_examples"] = self.num_examples
         self.example_learner["hidden_size"]  = self.embedding_dim
         self.example_learner["cond_dim"]     = self.embedding_dim
@@ -155,29 +186,8 @@ class ExampleLearningV2Config(BaseModel):
             elif aug.get("type") == "permute":
                 aug["length"] = self.max_num_params
 
-        # from-scratch only: propagate into stroke_embedder / stroke_renderer
-        using_pretrained = bool(self.pretrained_stroke_rendering_run_dir)
-        using_scratch = self.stroke_embedder is not None or self.stroke_renderer is not None
-
-        if using_pretrained and using_scratch:
-            raise ValueError(
-                "Cannot specify both 'pretrained_stroke_rendering_run_dir' and "
-                "'stroke_embedder'/'stroke_renderer'.  Use one or the other."
-            )
-        if not using_pretrained:
-            if self.stroke_embedder is None or self.stroke_renderer is None:
-                raise ValueError(
-                    "When 'pretrained_stroke_rendering_run_dir' is empty you must "
-                    "provide both 'stroke_embedder' and 'stroke_renderer' configs "
-                    "for from-scratch training."
-                )
-            self.stroke_embedder["proj_dim"]   = self.embedding_dim
-            self.stroke_embedder["max_tokens"] = self.max_num_params
-            self.stroke_renderer["hidden_size"] = self.embedding_dim
+        self.stroke_embedder["proj_dim"]    = self.embedding_dim
+        self.stroke_embedder["max_tokens"]  = self.max_num_params
+        self.stroke_renderer["hidden_size"] = self.embedding_dim
 
         return self
-
-    @property
-    def from_scratch(self) -> bool:
-        """True when training stroke models from scratch (no pretrained renderer)."""
-        return not bool(self.pretrained_stroke_rendering_run_dir)

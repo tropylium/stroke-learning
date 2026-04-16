@@ -8,8 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 import wandb
 from src.example_learning_v2.config import ExampleLearningV2Config
 from src.example_learning_v2.run import ExampleLearningV2Run
-from src.example_learning_v2.setup import (evaluate, save_checkpoint,
-                                           train_epoch)
+from src.example_learning_v2.setup import evaluate, train_epoch
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
 
@@ -168,18 +167,10 @@ def main(hydra_cfg: DictConfig) -> None:
     wandb.log(final_log, step=cfg.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")
 
-    save_checkpoint(
-        run.run_dir,
-        run.stroke_embedder, run.image_embedder,
-        run.example_learner, run.renderer,
-        cfg.model_dump(),
+    run.save_checkpoint(
         epoch=cfg.training.epochs,
         test_loss=final_test_loss,
         name="final",
-    )
-    logger.info(
-        f"Models saved to {run.run_dir}/final_{{stroke_embedder,image_embedder,"
-        f"example_learner,renderer}}.pt"
     )
 
     wandb.finish()
