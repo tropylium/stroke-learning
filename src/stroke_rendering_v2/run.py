@@ -10,11 +10,6 @@ Construction:
         Reload a saved run in full: dataset, models, optimizer/scheduler
         recreated from the saved config.  Useful for re-evaluation or resuming
         training.
-
-    StrokeRenderingV2Run.load_models(run_dir, checkpoint_name="final", device=None)
-        Load only the pretrained embedder and renderer.  Does not construct a
-        run object — returns (embedder, renderer) directly.  Intended for tasks
-        that need pretrained weights without any training infrastructure.
 """
 import logging
 from dataclasses import dataclass, field
@@ -36,7 +31,6 @@ from .model import StrokeRenderer
 from .setup import (
     evaluate_all,
     get_loss_fn,
-    load_checkpoint,
     setup_augment,
     setup_dataset,
     setup_models,
@@ -162,7 +156,7 @@ class StrokeRenderingV2Run:
             raw = yaml.safe_load(f)
         cfg = StrokeRenderingV2Config(**raw)
 
-        _, embedder, renderer, _ = load_checkpoint(run_dir, checkpoint_name, device)
+        embedder, renderer = cls.load_checkpoint(run_dir, checkpoint_name, device)
         augment = setup_augment(embedder, log)
 
         dataset = setup_dataset(
@@ -191,26 +185,6 @@ class StrokeRenderingV2Run:
             loss_fn=loss_fn,
             logger=log,
         )
-
-    @classmethod
-    def load_models(
-        cls,
-        run_dir: Path,
-        checkpoint_name: str = "final",
-        device: torch.device | None = None,
-    ) -> tuple[StrokeEmbedder, StrokeRenderer]:
-        """Load pretrained embedder and renderer from a checkpoint.
-
-        Does not construct a run object.  No dataset, optimizer, or logging
-        is initialised — intended for downstream tasks that only need the
-        trained weights.
-
-        Returns:
-            (embedder, renderer) — both in eval mode on the requested device.
-        """
-        device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        _, embedder, renderer, _ = load_checkpoint(Path(run_dir), checkpoint_name, device)
-        return embedder, renderer
 
     # ------------------------------------------------------------------
     # Private helpers shared by new() and from_checkpoint()
@@ -294,6 +268,55 @@ class StrokeRenderingV2Run:
         vae = load_autoencoder(cfg.vae_model_id).to(device)
         log.info("VAE loaded.")
         return vae
+
+    # ------------------------------------------------------------------
+    # Checkpointing
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def load_checkpoint(
+        cls,
+        run_dir: Path,
+        checkpoint_name: str = "final",
+        device: torch.device | None = None,
+    ) -> tuple[StrokeEmbedder, StrokeRenderer]:
+        """Load embedder and renderer from a checkpoint directory.
+
+        Returns:
+            (embedder, renderer) — both in eval mode on the requested device.
+        """
+        device = device or torch.device("cpu")
+        ckpt_dir = Path(run_dir) / checkpoint_name
+        embedder = StrokeEmbedder.load(ckpt_dir / "stroke_embedder", device=device)
+        renderer = StrokeRenderer.load(ckpt_dir / "stroke_renderer", device=device)
+        return embedder, renderer
+
+    def save_checkpoint(
+        self,
+        epoch: int,
+        test_loss: float,
+        name: str = "final",
+    ) -> None:
+        """Save a checkpoint under self.run_dir/{name}/.
+
+        Layout:
+            run_dir/
+              {name}/
+                checkpoint.yaml          ← {epoch, test_loss}
+                stroke_embedder/
+                  config.yaml
+                  weights.pt
+                stroke_renderer/
+                  config.yaml
+                  weights.pt
+        """
+        ckpt_dir = self.run_dir / name
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        with open(ckpt_dir / "checkpoint.yaml", "w") as f:
+            yaml.dump({"epoch": epoch, "test_loss": test_loss}, f)
+        self.embedder.save(ckpt_dir / "stroke_embedder")
+        self.renderer.save(ckpt_dir / "stroke_renderer")
+        self.logger.info(f"Checkpoint saved to {ckpt_dir}")
 
     @staticmethod
     def _make_optimizer_scheduler(
