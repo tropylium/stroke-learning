@@ -40,6 +40,12 @@ class TrainingConfig(BaseModel):
     # preventing the renderer from memorising test strokes during training.
     stroke_train_fraction: float = 0.9
 
+    # Number of epochs to keep the example learner frozen at the start of
+    # training.  Only meaningful when example_learner_checkpoint is set;
+    # validated to be 0 when training from scratch.  After this many epochs
+    # the learner is unfrozen and trained normally at lr_example_learner.
+    example_learner_freeze_epochs: int = 0
+
 
 class WandbConfig(BaseModel):
     model_config = {"extra": "ignore"}
@@ -171,6 +177,12 @@ class ExampleLearningV2Config(BaseModel):
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
         if self.num_query < 1:
             raise ValueError(f"num_query must be >= 1, got {self.num_query}")
+        if self.training.example_learner_freeze_epochs > 0 and self.example_learner_checkpoint is None:
+            raise ValueError(
+                "training.example_learner_freeze_epochs is only valid when "
+                "example_learner_checkpoint is set (pretrained model). "
+                "Set example_learner_freeze_epochs=0 for from-scratch training."
+            )
 
         # ── Propagate global fields to sub-configs ──────────────────────────
         self.image_embedder["embedding_dim"] = self.embedding_dim

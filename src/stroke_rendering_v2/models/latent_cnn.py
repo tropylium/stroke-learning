@@ -33,6 +33,9 @@ _GN_NUM_GROUPS = 8           # GroupNorm groups; all channel counts must be divi
 class LatentCNNConfig(StrokeRendererConfig):
     base_channels: int = 64   # channel width of stage A; halves each stage
     num_res_blocks: int = 2   # ResBlocks per stage
+    num_stroke_tokens: int = (
+        1  # tokens allocated for the stroke embedding (ablation default: 1)
+    )
 
     @model_validator(mode="after")
     def _validate(self):
@@ -101,7 +104,9 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
         C = config.base_channels
         # When conditioned, the stroke embedding and conditioning vector are
         # concatenated before the linear head.
-        first_dim = config.embedding_dim + (config.cond_dim or 0)
+        first_dim = config.num_stroke_tokens * config.embedding_dim + (
+            config.cond_dim or 0
+        )
         self.linear = nn.Sequential(
             nn.Linear(first_dim, C * _LATENT_SPATIAL_START ** 2),
             nn.SiLU(),
@@ -124,7 +129,9 @@ class LatentCNN(StrokeRenderer[LatentCNNConfig]):
 
     def forward(self, embedding: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
         # embedding: (B, 1, embedding_dim) — squeeze token dim for linear layers
-        x = embedding.squeeze(1)
+        x = embedding.reshape(
+            -1, self.config.embedding_dim * self.config.num_stroke_tokens
+        )
 
         if self.config.cond_dim is not None:
             if cond is None:

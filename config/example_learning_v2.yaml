@@ -1,6 +1,7 @@
 defaults:
   - image_embedder: latent_patch
   - example_learner: pooling_transformer
+  - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -66,13 +67,6 @@ vae_model_id: "stabilityai/sd-vae-ft-mse"
 stroke_embedder:
   type: param_token
   num_freqs: 4
-stroke_renderer:
-  type: dit_renderer
-  num_layers: 4
-  num_heads: 6
-  patch_size: 4
-  pos_embed_type: sincos
-  dropout: 0.1
 
 # ── Pretrained checkpoints (optional) ──────────────────────────────────────
 # Set any of these to a model directory path to load pretrained weights
@@ -112,6 +106,10 @@ training:
   lr_image_embedder:  1.0e-3
   lr_example_learner: 1.0e-3
   lr_renderer:        1.0e-3
+
+  # Number of epochs to keep the example learner frozen when loading from a
+  # pretrained checkpoint.  Ignored (and must be 0) when training from scratch.
+  example_learner_freeze_epochs: 0
 
 wandb:
   disabled: false

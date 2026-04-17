@@ -56,6 +56,14 @@ def main(hydra_cfg: DictConfig) -> None:
         )
         wandb.log({"model/total_params": total_params}, step=0)
 
+    freeze_epochs = cfg.training.example_learner_freeze_epochs
+    if freeze_epochs > 0:
+        run.example_learner.requires_grad_(False)
+        logger.info(
+            f"Example learner frozen for first {freeze_epochs} epoch(s) "
+            f"(pretrained checkpoint protection)."
+        )
+
     # Training loop
     logger.info(f"Training for {cfg.training.epochs} epochs...")
     for epoch in range(cfg.training.epochs + 1):
@@ -107,6 +115,10 @@ def main(hydra_cfg: DictConfig) -> None:
 
         if epoch >= cfg.training.epochs:
             break
+
+        if freeze_epochs > 0 and epoch == freeze_epochs:
+            run.example_learner.requires_grad_(True)
+            logger.info(f"Example learner unfrozen at epoch {epoch}.")
 
         run.dataset.update_epoch(epoch)
         train_loss = train_epoch(
