@@ -10,11 +10,15 @@ Construction:
         Reload a saved run in full: datasets, all three models, optimizer and
         scheduler recreated from the saved config.
 
-    ContrastiveRun.load_models(run_dir, checkpoint_name="final", device=None)
+    ContrastiveRun.load_checkpoint(run_dir, checkpoint_name="final", device=None)
         Load the three trained models only (no dataset, optimizer, logging).
         Returns (stroke_embedder, image_embedder, example_learner).
         Intended for downstream tasks such as example_learning_v2 that want
         to initialise from a contrastive pre-training checkpoint.
+
+Instance methods:
+    run.save_checkpoint(epoch, test_loss, name="final")
+        Save all three models under run_dir/name/.
 """
 import logging
 from dataclasses import dataclass
@@ -33,9 +37,7 @@ from src.example_learning_v2.model import ExampleLearner
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset
 from .setup import (
-    load_checkpoint,
     make_optimizer_scheduler,
-    save_checkpoint,
     setup_datasets,
     setup_models,
     setup_unseen_loader,
@@ -152,7 +154,7 @@ class ContrastiveRun:
             raw = yaml.safe_load(f)
         cfg = ContrastiveConfig(**raw)
 
-        stroke_embedder, image_embedder, example_learner = load_checkpoint(
+        stroke_embedder, image_embedder, example_learner = cls.load_checkpoint(
             run_dir, checkpoint_name, device
         )
         dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
@@ -179,13 +181,13 @@ class ContrastiveRun:
         )
 
     @classmethod
-    def load_models(
+    def load_checkpoint(
         cls,
         run_dir: Path,
         checkpoint_name: str = "final",
         device: torch.device | None = None,
     ) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner]:
-        """Load all three trained models from a checkpoint.
+        """Load the three trained models from a checkpoint directory.
 
         Does not construct a run object — no dataset, optimizer, or logging.
         Intended for downstream tasks (e.g. example_learning_v2) that want to
@@ -195,8 +197,41 @@ class ContrastiveRun:
             (stroke_embedder, image_embedder, example_learner)
             — all in eval mode on the requested device.
         """
-        device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        return load_checkpoint(Path(run_dir), checkpoint_name, device)
+        device   = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt_dir = Path(run_dir) / checkpoint_name
+
+        stroke_embedder = StrokeEmbedder.load(ckpt_dir / "stroke_embedder", device=device)
+        image_embedder  = ImageEmbedder.load(ckpt_dir / "image_embedder",   device=device)
+        example_learner = ExampleLearner.load(ckpt_dir / "example_learner", device=device)
+
+        return stroke_embedder, image_embedder, example_learner
+
+    def save_checkpoint(
+        self,
+        epoch: int,
+        test_loss: float,
+        name: str = "final",
+    ) -> None:
+        """Save all three models under run_dir/name/.
+
+        Creates:
+            run_dir/name/checkpoint.yaml  — run metadata
+            run_dir/name/stroke_embedder/ — config.yaml + weights.pt
+            run_dir/name/image_embedder/  — config.yaml + weights.pt
+            run_dir/name/example_learner/ — config.yaml + weights.pt
+        """
+        ckpt_dir = self.run_dir / name
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        with open(ckpt_dir / "checkpoint.yaml", "w") as f:
+            yaml.dump(
+                {"epoch": epoch, "test_loss": test_loss, "config": self.cfg.model_dump()},
+                f,
+            )
+
+        self.stroke_embedder.save(ckpt_dir / "stroke_embedder")
+        self.image_embedder.save(ckpt_dir / "image_embedder")
+        self.example_learner.save(ckpt_dir / "example_learner")
 
     # ------------------------------------------------------------------
     # Private helpers

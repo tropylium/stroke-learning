@@ -14,7 +14,6 @@ from src.example_contrastive.run import ContrastiveRun
 from src.example_contrastive.setup import (
     embed_similarity_matrix,
     evaluate,
-    save_checkpoint,
     similarity_grid_figure,
     train_epoch,
 )
@@ -131,13 +130,21 @@ def main(hydra_cfg: DictConfig) -> None:
         if cfg.wandb.disabled:
             logger.info("WandB disabled")
 
+    def _reduce(loss: float, pos_sim: float, neg_sim: float) -> tuple[float, float, float]:
+        """Average scalar metrics across all processes."""
+        if accelerator.num_processes == 1:
+            return loss, pos_sim, neg_sim
+        t = torch.tensor([loss, pos_sim, neg_sim], device=device)
+        t = accelerator.reduce(t, reduction="mean")
+        return t[0].item(), t[1].item(), t[2].item()
+
     # Training loop
     logger.info(f"Training for {cfg.training.epochs} epochs...")
     for epoch in range(cfg.training.epochs + 1):
 
         # Evaluation at epoch 0 gives an untrained baseline
         if epoch % cfg.wandb.test_interval == 0:
-            test_loss, test_pos_sim, test_neg_sim = evaluate(
+            test_loss, test_pos_sim, test_neg_sim = _reduce(*evaluate(
                 run.stroke_embedder,
                 run.image_embedder,
                 run.example_learner,
@@ -145,7 +152,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 device,
                 cfg.temperature,
                 loss_type=cfg.loss_type,
-            )
+            ))
             log_dict: dict = {
                 "test_loss":    test_loss,
                 "test_pos_sim": test_pos_sim,
@@ -154,7 +161,7 @@ def main(hydra_cfg: DictConfig) -> None:
 
             unseen_loss = None
             if run.unseen_loader is not None:
-                unseen_loss, unseen_pos_sim, unseen_neg_sim = evaluate(
+                unseen_loss, unseen_pos_sim, unseen_neg_sim = _reduce(*evaluate(
                     run.stroke_embedder,
                     run.image_embedder,
                     run.example_learner,
@@ -162,7 +169,7 @@ def main(hydra_cfg: DictConfig) -> None:
                     device,
                     cfg.temperature,
                     loss_type=cfg.loss_type,
-                )
+                ))
                 log_dict["unseen_test_loss"]    = unseen_loss
                 log_dict["unseen_test_pos_sim"] = unseen_pos_sim
                 log_dict["unseen_test_neg_sim"] = unseen_neg_sim
@@ -209,7 +216,7 @@ def main(hydra_cfg: DictConfig) -> None:
             break
 
         run.dataset.update_epoch(epoch)
-        train_loss, train_pos_sim, train_neg_sim = train_epoch(
+        train_loss, train_pos_sim, train_neg_sim = _reduce(*train_epoch(
             run.stroke_embedder,
             run.image_embedder,
             run.example_learner,
@@ -219,7 +226,7 @@ def main(hydra_cfg: DictConfig) -> None:
             temperature=cfg.temperature,
             loss_type=cfg.loss_type,
             grad_clip=cfg.training.grad_clip,
-        )
+        ))
 
         if run.scheduler is not None:
             run.scheduler.step()
@@ -246,7 +253,7 @@ def main(hydra_cfg: DictConfig) -> None:
             )
 
     # Final evaluation and checkpoint
-    final_test_loss, final_pos_sim, final_neg_sim = evaluate(
+    final_test_loss, final_pos_sim, final_neg_sim = _reduce(*evaluate(
         run.stroke_embedder,
         run.image_embedder,
         run.example_learner,
@@ -254,7 +261,7 @@ def main(hydra_cfg: DictConfig) -> None:
         device,
         cfg.temperature,
         loss_type=cfg.loss_type,
-    )
+    ))
     final_log: dict = {
         "model/final_test_loss": final_test_loss,
         "model/final_pos_sim":   final_pos_sim,
@@ -263,7 +270,7 @@ def main(hydra_cfg: DictConfig) -> None:
 
     final_unseen_loss = None
     if run.unseen_loader is not None:
-        final_unseen_loss, final_unseen_pos_sim, final_unseen_neg_sim = evaluate(
+        final_unseen_loss, final_unseen_pos_sim, final_unseen_neg_sim = _reduce(*evaluate(
             run.stroke_embedder,
             run.image_embedder,
             run.example_learner,
@@ -271,7 +278,7 @@ def main(hydra_cfg: DictConfig) -> None:
             device,
             cfg.temperature,
             loss_type=cfg.loss_type,
-        )
+        ))
         final_log["model/final_unseen_test_loss"]    = final_unseen_loss
         final_log["model/final_unseen_pos_sim"]      = final_unseen_pos_sim
         final_log["model/final_unseen_neg_sim"] = final_unseen_neg_sim
@@ -283,20 +290,12 @@ def main(hydra_cfg: DictConfig) -> None:
 
     # Checkpoint — filesystem write, main process only.
     if accelerator.is_main_process:
-        save_checkpoint(
-            run.run_dir,
-            accelerator.unwrap_model(run.stroke_embedder, keep_torch_compile=False),
-            accelerator.unwrap_model(run.image_embedder, keep_torch_compile=False),
-            accelerator.unwrap_model(run.example_learner, keep_torch_compile=False),
-            cfg.model_dump(),
-            epoch=cfg.training.epochs,
-            test_loss=final_test_loss,
-            name="final",
-        )
-        logger.info(
-            f"Models saved to {run.run_dir}/final_{{stroke_embedder,image_embedder,"
-            f"example_learner}}.pt"
-        )
+        # Unwrap DDP/compile wrappers before saving.
+        run.stroke_embedder = accelerator.unwrap_model(run.stroke_embedder, keep_torch_compile=False)
+        run.image_embedder  = accelerator.unwrap_model(run.image_embedder,  keep_torch_compile=False)
+        run.example_learner = accelerator.unwrap_model(run.example_learner, keep_torch_compile=False)
+        run.save_checkpoint(epoch=cfg.training.epochs, test_loss=final_test_loss)
+        logger.info(f"Models saved to {run.run_dir}/final/{{stroke_embedder,image_embedder,example_learner}}/")
 
     wandb.finish()
     logger.info(f"Done. All outputs at: {run.run_dir}")

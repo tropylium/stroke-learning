@@ -2,23 +2,19 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import yaml
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from torch.utils.data import DataLoader
 
-matplotlib.use("Agg")
-
-import wandb  # noqa: E402 — imported after matplotlib backend is set
-from src.example_learning_v2 import (
-    ExampleLearner,
-    build_example_learner,
-)
+import wandb
+from src.example_learning_v2 import ExampleLearner, build_example_learner
 from src.strokes_v2 import (
     ImageEmbedder,
     StrokeDataset,
@@ -29,7 +25,6 @@ from src.strokes_v2 import (
 
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
-
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -372,6 +367,51 @@ def nt_xent_loss(
 
 
 # ---------------------------------------------------------------------------
+# Cross-GPU negative gathering
+# ---------------------------------------------------------------------------
+
+
+def _all_gather_with_grad(
+    z_a: torch.Tensor,  # (B, D) — local embeddings, view A
+    z_b: torch.Tensor,  # (B, D) — local embeddings, view B
+    stroke_idx: torch.Tensor,  # (B,)   — local stroke type labels
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """All-gather embeddings across processes to form global negative pool.
+
+    Remote slices are stop-grad; the local slice retains the gradient so
+    that backward only touches the local model parameters. This is the
+    standard SimCLR multi-GPU trick: each GPU contributes its own local
+    batch as negatives for every other GPU without extra backward cost.
+
+    Falls through with the original tensors when not in a distributed run.
+    """
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return z_a, z_b, stroke_idx
+
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+
+    gathered_z_a = [torch.zeros_like(z_a) for _ in range(world_size)]
+    gathered_z_b = [torch.zeros_like(z_b) for _ in range(world_size)]
+    gathered_idx = [torch.zeros_like(stroke_idx) for _ in range(world_size)]
+
+    dist.all_gather(gathered_z_a, z_a.contiguous())
+    dist.all_gather(gathered_z_b, z_b.contiguous())
+    dist.all_gather(gathered_idx, stroke_idx.contiguous())
+
+    # Restore gradient flow through the local slice only.
+    gathered_z_a[rank] = z_a
+    gathered_z_b[rank] = z_b
+
+    return (
+        torch.cat(gathered_z_a, dim=0),
+        torch.cat(gathered_z_b, dim=0),
+        torch.cat(gathered_idx, dim=0),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Train / evaluate
 # ---------------------------------------------------------------------------
 
@@ -409,6 +449,8 @@ def train_epoch(
                           va_latents, va_params)
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
+
+        z_a, z_b, stroke_idx = _all_gather_with_grad(z_a, z_b, stroke_idx)
 
         if loss_type == "supcon":
             loss, pos_sim, neg_sim = supcon_loss(z_a, z_b, stroke_idx, temperature)
@@ -465,6 +507,8 @@ def evaluate(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
+        z_a, z_b, stroke_idx = _all_gather_with_grad(z_a, z_b, stroke_idx)
+
         if loss_type == "supcon":
             loss, pos_sim, neg_sim = supcon_loss(z_a, z_b, stroke_idx, temperature)
         else:
@@ -482,15 +526,18 @@ def evaluate(
 # ---------------------------------------------------------------------------
 
 def similarity_grid_figure(
-    sim: np.ndarray,      # (N, N) cosine-similarity matrix
-    labels: list[str],    # N tick labels
+    sim: np.ndarray,      # (R, C) cosine-similarity matrix
+    labels: list[str],    # K tick labels (shared for rows=view A, cols=view B)
     title: str = "Cosine similarity",
 ) -> Figure:
     """Render a cosine-similarity matrix as a labelled heatmap.
 
+    Rows correspond to view-A embeddings and columns to view-B embeddings,
+    so the diagonal is the positive-pair similarity for each stroke type.
+
     Args:
-        sim:    (N, N) numpy array of cosine similarities in [-1, 1].
-        labels: Tick labels for rows and columns.
+        sim:    (K, K) numpy array of cosine similarities in [-1, 1].
+        labels: Tick labels for stroke types (applied to both axes).
         title:  Figure title.
 
     Returns:
@@ -498,12 +545,16 @@ def similarity_grid_figure(
         (``plt.close(fig)``) after use.
     """
     N = len(labels)
-    fig, ax = plt.subplots(figsize=(max(4, N * 0.9), max(4, N * 0.9)))
+    fig = Figure(figsize=(max(4, N * 0.9), max(4, N * 0.9)))
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
     im = ax.imshow(sim, vmin=-1.0, vmax=1.0, cmap="RdBu_r")
     ax.set_xticks(range(N))
     ax.set_yticks(range(N))
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
     ax.set_yticklabels(labels, fontsize=8)
+    ax.set_xlabel("view B", fontsize=9)
+    ax.set_ylabel("view A", fontsize=9)
     for i in range(N):
         for j in range(N):
             ax.text(j, i, f"{sim[i, j]:.2f}", ha="center", va="center",
@@ -524,16 +575,20 @@ def embed_similarity_matrix(
     seed: int = 0,
 ) -> tuple[np.ndarray, list[str]]:
     """Sample one (view_a, view_b) pair per stroke type and compute the
-    pairwise cosine-similarity matrix of their embeddings.
+    (K, K) cosine-similarity matrix of view-A rows against view-B columns.
+
+    The diagonal holds positive-pair similarities; off-diagonal entries are
+    cross-type (negative) similarities.
 
     Returns:
-        sim:    (2*K, 2*K) numpy array of cosine similarities.
-        labels: 2*K tick labels, interleaved as [name_0/a, name_0/b, …].
+        sim:    (K, K) numpy array of cosine similarities, rows=view A, cols=view B.
+        labels: K tick labels, one per stroke type.
     """
     for m in [stroke_embedder, image_embedder, example_learner]:
         m.eval()
 
-    embeddings: list[torch.Tensor] = []
+    z_as: list[torch.Tensor] = []
+    z_bs: list[torch.Tensor] = []
     labels: list[str] = []
 
     for k, ds in enumerate(dataset.config.stroke_datasets):
@@ -548,75 +603,11 @@ def embed_similarity_matrix(
             vb_lat.unsqueeze(0).to(device),
             vb_par.unsqueeze(0).to(device),
         ).squeeze(0)
-        embeddings.extend([z_a, z_b])
-        name = ds.config.stroke_name
-        labels.extend([f"{name}/a", f"{name}/b"])
+        z_as.append(z_a)
+        z_bs.append(z_b)
+        labels.append(ds.config.stroke_name)
 
-    z = F.normalize(torch.stack(embeddings, dim=0), dim=1)
-    sim = (z @ z.T).cpu().numpy()
+    za = F.normalize(torch.stack(z_as, dim=0), dim=1)  # (K, D)
+    zb = F.normalize(torch.stack(z_bs, dim=0), dim=1)  # (K, D)
+    sim = (za @ zb.T).cpu().numpy()                    # (K, K)
     return sim, labels
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint
-# ---------------------------------------------------------------------------
-
-def save_checkpoint(
-    run_dir: Path,
-    stroke_embedder: StrokeEmbedder,
-    image_embedder: ImageEmbedder,
-    example_learner: ExampleLearner,
-    config: dict,
-    epoch: int,
-    test_loss: float,
-    name: str = "final",
-) -> None:
-    """Save state dicts for the three trained models."""
-    run_meta = {"config": config, "epoch": epoch, "test_loss": test_loss}
-    for model_key, model in [
-        ("stroke_embedder", stroke_embedder),
-        ("image_embedder",  image_embedder),
-        ("example_learner", example_learner),
-    ]:
-        torch.save(
-            {
-                "state_dict":   model.state_dict(),
-                "model_config": model.config.model_dump(),
-                **run_meta,
-            },
-            run_dir / f"{name}_{model_key}.pt",
-        )
-
-
-def load_checkpoint(
-    run_dir: Path,
-    checkpoint_name: str = "final",
-    device: torch.device = torch.device("cpu"),
-) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner]:
-    """Reconstruct the three models from a saved contrastive checkpoint."""
-    def _load(key: str) -> dict:
-        return torch.load(
-            run_dir / f"{checkpoint_name}_{key}.pt",
-            map_location=device,
-            weights_only=False,
-        )
-
-    se_ckpt = _load("stroke_embedder")
-    ie_ckpt = _load("image_embedder")
-    el_ckpt = _load("example_learner")
-
-    stroke_embedder = build_stroke_embedder(se_ckpt["model_config"])
-    stroke_embedder.load_state_dict(se_ckpt["state_dict"])
-    stroke_embedder = stroke_embedder.to(device).eval()
-
-    ie_cfg = ie_ckpt["model_config"]
-    ie_cls, ie_config_cls = get_image_embedder_class(ie_cfg["type"])
-    image_embedder = ie_cls(ie_config_cls(**ie_cfg))
-    image_embedder.load_state_dict(ie_ckpt["state_dict"])
-    image_embedder = image_embedder.to(device).eval()
-
-    example_learner = build_example_learner(el_ckpt["model_config"])
-    example_learner.load_state_dict(el_ckpt["state_dict"])
-    example_learner = example_learner.to(device).eval()
-
-    return stroke_embedder, image_embedder, example_learner
