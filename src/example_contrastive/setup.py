@@ -2,29 +2,30 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-import yaml
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from torch.utils.data import DataLoader
 
-import wandb
 from src.example_learning_v2 import ExampleLearner, build_example_learner
+from src.stroke_rendering_v2.model import StrokeRenderer, build_stroke_renderer
 from src.strokes_v2 import (
     ImageEmbedder,
     StrokeDataset,
     StrokeEmbedder,
     build_stroke_embedder,
     get_image_embedder_class,
+    vae_decode,
 )
 
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
+
+LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -145,28 +146,30 @@ def setup_models(
     stroke_datasets: list[StrokeDataset],
     logger: logging.Logger,
     device: torch.device,
-) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner]:
-    """Build all three models from config with randomly initialised weights.
+) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
+    """Build all four models from config with randomly initialised weights.
 
     Injected fields (not required in the user-facing config dicts):
       stroke_embedder : num_stroke_params — from first stroke dataset's num_params
+      stroke_renderer : embedding_dim / image_size / image_channels /
+                        num_stroke_tokens / cond_dim — all derived below
     """
     ref_ds = stroke_datasets[0]
     num_stroke_params = ref_ds.num_params
     latent_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
-    latent_channels   = 4                               # SD VAE always 4-channel
 
     # ── Stroke embedder ──
     stroke_emb = build_stroke_embedder(
         {**cfg.stroke_embedder, "num_stroke_params": num_stroke_params}
     ).to(device)
 
-    # ── Image embedder (inject dataset-derived spatial dims) ──
+    # ── Image embedder (inject dataset-derived spatial dims last so they win
+    # over any placeholder values present in the sub-config) ──
     embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
     image_emb = embedder_cls(embedder_config_cls(**{
-        "image_size":     latent_image_size,
-        "image_channels": latent_channels,
         **cfg.image_embedder,
+        "image_size":     latent_image_size,
+        "image_channels": LATENT_CHANNELS,
     })).to(device)
 
     # ── Dimension consistency check ──
@@ -193,15 +196,25 @@ def setup_models(
         {**cfg.example_learner, "num_examples": cfg.num_examples}
     ).to(device)
 
-    se_p = sum(p.numel() for p in stroke_emb.parameters())
-    ie_p = sum(p.numel() for p in image_emb.parameters())
-    el_p = sum(p.numel() for p in learner.parameters())
+    # ── Stroke renderer (conditioned on example_learner's cond_dim) ──
+    renderer = build_stroke_renderer({
+        **cfg.stroke_renderer,
+        "embedding_dim":     stroke_emb.embedding_dim(),
+        "image_size":        latent_image_size,
+        "image_channels":    LATENT_CHANNELS,
+        "num_stroke_tokens": stroke_emb.num_tokens(),
+        "cond_dim":          cfg.embedding_dim,
+    }).to(device)
+
+    def _p(m: torch.nn.Module) -> str:
+        return f"{sum(p.numel() for p in m.parameters()):,}"
     logger.info(
-        f"StrokeEmbedder ({type(stroke_emb).__name__}): {se_p:,} | "
-        f"ImageEmbedder ({type(image_emb).__name__}): {ie_p:,} | "
-        f"ExampleLearner ({type(learner).__name__}): {el_p:,}"
+        f"StrokeEmbedder ({type(stroke_emb).__name__}): {_p(stroke_emb)} | "
+        f"ImageEmbedder ({type(image_emb).__name__}): {_p(image_emb)} | "
+        f"ExampleLearner ({type(learner).__name__}): {_p(learner)} | "
+        f"Renderer ({type(renderer).__name__}): {_p(renderer)}"
     )
-    return stroke_emb, image_emb, learner
+    return stroke_emb, image_emb, learner, renderer
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +226,7 @@ def make_optimizer_scheduler(
     stroke_embedder: nn.Module,
     image_embedder: nn.Module,
     example_learner: nn.Module,
+    renderer: nn.Module,
 ) -> tuple[torch.optim.Optimizer, Any]:
     t = cfg.training
     optimizer = torch.optim.AdamW(
@@ -220,6 +234,7 @@ def make_optimizer_scheduler(
             {"params": stroke_embedder.parameters(), "lr": t.lr_stroke_embedder},
             {"params": image_embedder.parameters(),  "lr": t.lr_image_embedder},
             {"params": example_learner.parameters(), "lr": t.lr_example_learner},
+            {"params": renderer.parameters(),        "lr": t.lr_renderer},
         ],
         weight_decay=t.weight_decay,
     )
@@ -270,6 +285,28 @@ def _embed_view(
     img_tokens = image_embedder(latents.flatten(0, 1)).unflatten(0, (B, E))
     ex_tokens  = stroke_embedder(params.flatten(0, 1)).unflatten(0, (B, E))
     return example_learner(img_tokens, ex_tokens)   # (B, cond_dim)
+
+
+def _reconstruct_cross_view(
+    stroke_embedder: nn.Module,
+    renderer: nn.Module,
+    cond: torch.Tensor,       # (B, cond_dim) — from the OTHER view
+    target_params: torch.Tensor,   # (B, E, P, 4) — params of the view being reconstructed
+    target_latents: torch.Tensor,  # (B, E, C, H, W) — ground-truth latents to match
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Render latents for every example in ``target_params`` using ``cond``.
+
+    Broadcasts ``cond`` across the E query examples so one (B, cond_dim) vector
+    conditions E separate renderer calls per batch element. Returns the
+    predicted and ground-truth latents both flattened to (B*E, C, H, W) so the
+    caller can pass them straight to F.mse_loss.
+    """
+    B, E = target_latents.shape[:2]
+    stroke_tokens = stroke_embedder(target_params.flatten(0, 1))   # (B*E, T, D)
+    cond_expanded = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
+    pred = renderer(stroke_tokens, cond=cond_expanded)             # (B*E, C, H, W)
+    gt   = target_latents.flatten(0, 1)                            # (B*E, C, H, W)
+    return pred, gt
 
 
 def supcon_loss(
@@ -412,29 +449,108 @@ def _all_gather_with_grad(
 
 
 # ---------------------------------------------------------------------------
+# Pre-pool image-embedder probe
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def _pre_pool_similarity(
+    image_embedder: nn.Module,
+    latents_a: torch.Tensor,     # (B, E, C, H, W)
+    latents_b: torch.Tensor,     # (B, E, C, H, W)
+    stroke_idx: torch.Tensor,    # (B,)
+) -> tuple[float, float]:
+    """Cosine similarity between mean-pooled image-embedder outputs.
+
+    Probes whether the image embedder *alone* separates stroke classes before
+    the example_learner sees the tokens. Mean-pool over patches is the "dumb
+    baseline" pooling; if within-class sim ≫ across-class sim here, the
+    example_learner is not bottlenecked by the image embedder. If within-class
+    and across-class are close, a richer image encoder (e.g. ConvStem or a full
+    conv encoder with auxiliary reconstruction) is potentially worth adding.
+
+    Computed on the local batch only; per-process averages are reduced across
+    GPUs by the caller. Mean-pooling makes this the semantically-dumbest
+    possible read-out so any signal is a lower bound on what the embedder
+    preserves.
+
+    Each example inherits the batch's stroke_idx; view A and view B are
+    concatenated so the effective sample size is 2 · B · E.
+
+    Returns (pos_sim, neg_sim) as Python floats.
+    """
+    B, E = latents_a.shape[:2]
+
+    flat = torch.cat([latents_a, latents_b], dim=0).flatten(0, 1)  # (2BE, C, H, W)
+    tokens = image_embedder(flat)                                  # (2BE, N, D)
+    emb = F.normalize(tokens.mean(dim=1), dim=-1)                  # (2BE, D)
+
+    # stroke_idx -> [s0]*E, [s1]*E, ..., [s_{B-1}]*E, repeated for both views.
+    labels = stroke_idx.repeat_interleave(E).repeat(2)             # (2BE,)
+
+    sim = emb @ emb.T                                              # (2BE, 2BE)
+    self_mask = torch.eye(emb.shape[0], dtype=torch.bool, device=emb.device)
+    pos_mask = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask
+    neg_mask = ~self_mask & ~pos_mask
+    pos_sim = sim[pos_mask].mean().item() if pos_mask.any() else 0.0
+    neg_sim = sim[neg_mask].mean().item() if neg_mask.any() else 0.0
+    return pos_sim, neg_sim
+
+
+# ---------------------------------------------------------------------------
 # Train / evaluate
 # ---------------------------------------------------------------------------
+
+_METRIC_KEYS = (
+    "loss", "loss_contrastive", "loss_recon",
+    "pos_sim", "neg_sim",
+    "img_pos_sim", "img_neg_sim",
+)
+
+
+def _contrastive_loss(
+    z_a: torch.Tensor,
+    z_b: torch.Tensor,
+    stroke_idx: torch.Tensor,
+    temperature: float,
+    loss_type: str,
+) -> tuple[torch.Tensor, float, float]:
+    if loss_type == "supcon":
+        return supcon_loss(z_a, z_b, stroke_idx, temperature)
+    return nt_xent_loss(z_a, z_b, temperature)
+
 
 def train_epoch(
     stroke_embedder: nn.Module,
     image_embedder: nn.Module,
     example_learner: nn.Module,
+    renderer: nn.Module,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     temperature: float,
+    lambda_recon: float,
     loss_type: str = "supcon",
     grad_clip: float = 1.0,
-) -> tuple[float, float, float]:
+) -> dict[str, float]:
     """Run one training epoch.
 
-    Returns:
-        (avg_loss, avg_pos_sim, avg_neg_sim)
+    The objective per step is
+        loss = contrastive(z_a, z_b, stroke_idx)
+             + lambda_recon * 0.5 * (MSE(renderer(p_b, z_a), l_b)
+                                   + MSE(renderer(p_a, z_b), l_a))
+
+    Contrastive is computed on the globally-gathered embedding set (to preserve
+    single-GPU equivalence of the negative pool), while reconstruction uses the
+    local z's only — each GPU reconstructs its own view-B / view-A targets.
+
+    Returns a dict with per-epoch averages of:
+        loss, loss_contrastive, loss_recon, pos_sim, neg_sim
     """
-    for m in [stroke_embedder, image_embedder, example_learner]:
+    for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.train()
 
-    total_loss = total_pos_sim = total_neg_sim = 0.0
+    totals = {k: 0.0 for k in _METRIC_KEYS}
+
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
         stroke_idx = stroke_idx.to(device)
@@ -450,29 +566,48 @@ def train_epoch(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        z_a, z_b, stroke_idx = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        # Cross-view reconstruction uses LOCAL z's only.
+        pred_b, gt_b = _reconstruct_cross_view(stroke_embedder, renderer,
+                                               z_a, vb_params, vb_latents)
+        pred_a, gt_a = _reconstruct_cross_view(stroke_embedder, renderer,
+                                               z_b, va_params, va_latents)
+        loss_recon = 0.5 * (F.mse_loss(pred_b, gt_b) + F.mse_loss(pred_a, gt_a))
 
-        if loss_type == "supcon":
-            loss, pos_sim, neg_sim = supcon_loss(z_a, z_b, stroke_idx, temperature)
-        else:
-            loss, pos_sim, neg_sim = nt_xent_loss(z_a, z_b, temperature)
+        # Contrastive loss on globally-gathered embeddings.
+        z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        loss_c, pos_sim, neg_sim = _contrastive_loss(
+            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
+        )
+
+        # Pre-pool image-embedder probe (bottleneck diagnostic, local batch).
+        img_pos_sim, img_neg_sim = _pre_pool_similarity(
+            image_embedder, va_latents, vb_latents, stroke_idx,
+        )
+
+        loss = loss_c + lambda_recon * loss_recon
         loss.backward()
 
         if grad_clip > 0:
             all_params = (
                 list(stroke_embedder.parameters()) +
                 list(image_embedder.parameters()) +
-                list(example_learner.parameters())
+                list(example_learner.parameters()) +
+                list(renderer.parameters())
             )
             torch.nn.utils.clip_grad_norm_(all_params, grad_clip)
 
         optimizer.step()
-        total_loss    += loss.item()
-        total_pos_sim += pos_sim
-        total_neg_sim += neg_sim
+
+        totals["loss"]             += loss.item()
+        totals["loss_contrastive"] += loss_c.item()
+        totals["loss_recon"]       += loss_recon.item()
+        totals["pos_sim"]          += pos_sim
+        totals["neg_sim"]          += neg_sim
+        totals["img_pos_sim"]      += img_pos_sim
+        totals["img_neg_sim"]      += img_neg_sim
 
     n = len(dataloader)
-    return total_loss / n, total_pos_sim / n, total_neg_sim / n
+    return {k: v / n for k, v in totals.items()}
 
 
 @torch.no_grad()
@@ -480,20 +615,23 @@ def evaluate(
     stroke_embedder: nn.Module,
     image_embedder: nn.Module,
     example_learner: nn.Module,
+    renderer: nn.Module,
     dataloader: DataLoader,
     device: torch.device,
     temperature: float,
+    lambda_recon: float,
     loss_type: str = "supcon",
-) -> tuple[float, float, float]:
-    """Compute mean contrastive loss and similarity diagnostics over all batches.
+) -> dict[str, float]:
+    """Compute mean losses + similarity diagnostics over all batches.
 
-    Returns:
-        (avg_loss, avg_pos_sim, avg_neg_sim)
+    Mirrors train_epoch but without any backward / optimizer step. Returns
+    a dict with the same keys.
     """
-    for m in [stroke_embedder, image_embedder, example_learner]:
+    for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
 
-    total_loss = total_pos_sim = total_neg_sim = 0.0
+    totals = {k: 0.0 for k in _METRIC_KEYS}
+
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
         stroke_idx = stroke_idx.to(device)
@@ -507,18 +645,33 @@ def evaluate(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        z_a, z_b, stroke_idx = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        pred_b, gt_b = _reconstruct_cross_view(stroke_embedder, renderer,
+                                               z_a, vb_params, vb_latents)
+        pred_a, gt_a = _reconstruct_cross_view(stroke_embedder, renderer,
+                                               z_b, va_params, va_latents)
+        loss_recon = 0.5 * (F.mse_loss(pred_b, gt_b) + F.mse_loss(pred_a, gt_a))
 
-        if loss_type == "supcon":
-            loss, pos_sim, neg_sim = supcon_loss(z_a, z_b, stroke_idx, temperature)
-        else:
-            loss, pos_sim, neg_sim = nt_xent_loss(z_a, z_b, temperature)
-        total_loss    += loss.item()
-        total_pos_sim += pos_sim
-        total_neg_sim += neg_sim
+        z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        loss_c, pos_sim, neg_sim = _contrastive_loss(
+            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
+        )
+
+        img_pos_sim, img_neg_sim = _pre_pool_similarity(
+            image_embedder, va_latents, vb_latents, stroke_idx,
+        )
+
+        loss = loss_c + lambda_recon * loss_recon
+
+        totals["loss"]             += loss.item()
+        totals["loss_contrastive"] += loss_c.item()
+        totals["loss_recon"]       += loss_recon.item()
+        totals["pos_sim"]          += pos_sim
+        totals["neg_sim"]          += neg_sim
+        totals["img_pos_sim"]      += img_pos_sim
+        totals["img_neg_sim"]      += img_neg_sim
 
     n = len(dataloader)
-    return total_loss / n, total_pos_sim / n, total_neg_sim / n
+    return {k: v / n for k, v in totals.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -566,48 +719,140 @@ def similarity_grid_figure(
 
 
 @torch.no_grad()
-def embed_similarity_matrix(
+def sample_eval_views(
     stroke_embedder: nn.Module,
     image_embedder: nn.Module,
     example_learner: nn.Module,
     dataset,                # ContrastiveDataset
     device: torch.device,
     seed: int = 0,
-) -> tuple[np.ndarray, list[str]]:
-    """Sample one (view_a, view_b) pair per stroke type and compute the
-    (K, K) cosine-similarity matrix of view-A rows against view-B columns.
+) -> dict[str, Any]:
+    """Sample one (view_a, view_b) pair per stroke type and embed both views.
 
-    The diagonal holds positive-pair similarities; off-diagonal entries are
-    cross-type (negative) similarities.
+    Uses ``dataset.sample_by_stroke_idx`` so the sampled pair is deterministic
+    given ``seed``; call with the same seed across epochs to keep the same
+    evaluation pair throughout a run.
 
-    Returns:
-        sim:    (K, K) numpy array of cosine similarities, rows=view A, cols=view B.
-        labels: K tick labels, one per stroke type.
+    Returns a dict with keys:
+        labels:     list[str]              — K stroke names
+        va_latents: (K, E, C, H, W) tensor on ``device``
+        va_params:  (K, E, P, 4)           on ``device``
+        vb_latents: (K, E, C, H, W)        on ``device``
+        vb_params:  (K, E, P, 4)           on ``device``
+        z_a:        (K, cond_dim)          — raw (un-normalised) embeddings
+        z_b:        (K, cond_dim)
+
+    The raw latents and parameters are retained so downstream visualisation
+    (e.g. reconstruction grid) can reuse them without re-sampling.
     """
     for m in [stroke_embedder, image_embedder, example_learner]:
         m.eval()
 
-    z_as: list[torch.Tensor] = []
-    z_bs: list[torch.Tensor] = []
+    va_lat_list, va_par_list = [], []
+    vb_lat_list, vb_par_list = [], []
     labels: list[str] = []
 
     for k, ds in enumerate(dataset.config.stroke_datasets):
         va_lat, va_par, vb_lat, vb_par = dataset.sample_by_stroke_idx(k, seed=seed)
-        z_a = _embed_view(
-            stroke_embedder, image_embedder, example_learner,
-            va_lat.unsqueeze(0).to(device),
-            va_par.unsqueeze(0).to(device),
-        ).squeeze(0)
-        z_b = _embed_view(
-            stroke_embedder, image_embedder, example_learner,
-            vb_lat.unsqueeze(0).to(device),
-            vb_par.unsqueeze(0).to(device),
-        ).squeeze(0)
-        z_as.append(z_a)
-        z_bs.append(z_b)
+        va_lat_list.append(va_lat.to(device))
+        va_par_list.append(va_par.to(device))
+        vb_lat_list.append(vb_lat.to(device))
+        vb_par_list.append(vb_par.to(device))
         labels.append(ds.config.stroke_name)
 
-    za = F.normalize(torch.stack(z_as, dim=0), dim=1)  # (K, D)
-    zb = F.normalize(torch.stack(z_bs, dim=0), dim=1)  # (K, D)
-    sim = (za @ zb.T).cpu().numpy()                    # (K, K)
-    return sim, labels
+    va_latents = torch.stack(va_lat_list, dim=0)  # (K, E, C, H, W)
+    va_params  = torch.stack(va_par_list, dim=0)  # (K, E, P, 4)
+    vb_latents = torch.stack(vb_lat_list, dim=0)
+    vb_params  = torch.stack(vb_par_list, dim=0)
+
+    z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
+                      va_latents, va_params)   # (K, D)
+    z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
+                      vb_latents, vb_params)   # (K, D)
+
+    return {
+        "labels":     labels,
+        "va_latents": va_latents,
+        "va_params":  va_params,
+        "vb_latents": vb_latents,
+        "vb_params":  vb_params,
+        "z_a":        z_a,
+        "z_b":        z_b,
+    }
+
+
+def embed_similarity_matrix(
+    eval_views: dict[str, Any],
+) -> tuple[np.ndarray, list[str]]:
+    """Compute a (K, K) cosine-similarity matrix from pre-sampled views.
+
+    Rows are view-A embeddings, columns are view-B embeddings, so the diagonal
+    holds positive-pair similarities and off-diagonal entries are cross-type
+    (negative) similarities.
+    """
+    za = F.normalize(eval_views["z_a"], dim=1)   # (K, D)
+    zb = F.normalize(eval_views["z_b"], dim=1)   # (K, D)
+    sim = (za @ zb.T).detach().cpu().numpy()     # (K, K)
+    return sim, list(eval_views["labels"])
+
+
+# ---------------------------------------------------------------------------
+# Reconstruction grid visualisation
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def reconstruction_grid_figure(
+    stroke_embedder: nn.Module,
+    renderer: nn.Module,
+    vae: Any,
+    eval_views: dict[str, Any],
+    title: str = "Cross-view reconstruction",
+) -> Figure:
+    """Build a 2×K figure of originals (top) vs reconstructions (bottom).
+
+    For each stroke type k we use view-A's conditioning vector ``z_a[k]`` to
+    reconstruct the first example of view B (``vb_latents[k, 0]``). The pair
+    is deterministic given the seed used when the ``eval_views`` dict was
+    produced, so the same images appear across epochs.
+    """
+    for m in [stroke_embedder, renderer]:
+        m.eval()
+
+    labels     = eval_views["labels"]
+    z_a        = eval_views["z_a"]          # (K, D)
+    vb_latents = eval_views["vb_latents"]   # (K, E, C, H, W)
+    vb_params  = eval_views["vb_params"]    # (K, E, P, 4)
+
+    # Use the first example of view B per stroke type as the recon target.
+    target_lat = vb_latents[:, 0]            # (K, C, H, W)
+    target_par = vb_params[:, 0]             # (K, P, 4)
+
+    stroke_tokens = stroke_embedder(target_par)       # (K, T, D)
+    pred_lat = renderer(stroke_tokens, cond=z_a)      # (K, C, H, W)
+
+    # Decode via VAE to RGB in [0, 1].
+    gt_rgb   = vae_decode(vae, target_lat).detach().cpu().clamp(0, 1)  # (K, 3, H, W)
+    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)    # (K, 3, H, W)
+    gt_np   = gt_rgb.permute(0, 2, 3, 1).numpy()     # (K, H, W, 3)
+    pred_np = pred_rgb.permute(0, 2, 3, 1).numpy()
+
+    K = len(labels)
+    fig = Figure(figsize=(max(4, K * 1.6), 3.6))
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, K, squeeze=False)
+
+    for k in range(K):
+        ax_gt   = axes[0, k]
+        ax_pred = axes[1, k]
+        ax_gt.imshow(gt_np[k])
+        ax_pred.imshow(pred_np[k])
+        ax_gt.set_title(labels[k], fontsize=8)
+        for ax in (ax_gt, ax_pred):
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+    axes[0, 0].set_ylabel("original", fontsize=9)
+    axes[1, 0].set_ylabel("recon", fontsize=9)
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    return fig

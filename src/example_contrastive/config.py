@@ -39,6 +39,7 @@ class ContrastiveTrainingConfig(BaseModel):
     lr_stroke_embedder: float = 1e-4
     lr_image_embedder: float = 1e-4
     lr_example_learner: float = 1e-4
+    lr_renderer: float = 1e-4
 
 
 class ContrastiveWandbConfig(BaseModel):
@@ -98,6 +99,12 @@ class ContrastiveConfig(BaseModel):
     # Seed for the dataset RNG.
     dataset_seed: int = 42
 
+    # Parent directory under which the per-run directory is created:
+    #   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+    # Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs
+    # so they don't pollute the canonical runs/ tree.
+    run_dir_root: str = "runs/example_contrastive"
+
     # Contrastive loss variant.
     # "supcon"  — Supervised Contrastive Loss (Khosla et al., 2020). Uses
     #             stroke_idx labels so all same-type items in a batch are
@@ -110,13 +117,22 @@ class ContrastiveConfig(BaseModel):
     # Temperature for the contrastive loss (both supcon and nt_xent).
     temperature: float = 0.07
 
-    # Stroke embedder and image embedder + example learner configs.
-    # All three are required — there is no pretrained path for this task.
+    # Weight of the cross-view reconstruction loss (MSE in latent space) added
+    # to the contrastive loss:  total = contrastive + lambda_recon * recon.
+    # Set to 0 to ablate reconstruction; the renderer is still built and
+    # evaluated but does not receive gradients.
+    lambda_recon: float = 1.0
+
+    # HuggingFace VAE model ID used to decode latent tensors for visualisation.
+    vae_model_id: str = "stabilityai/sd-vae-ft-mse"
+
+    # Sub-configs. All four are required — there is no pretrained path here.
     # Fields propagated from the global config (num_examples, max_num_params,
     # embedding_dim) do not need to be repeated in these dicts.
     stroke_embedder: dict
     image_embedder: dict
     example_learner: dict
+    stroke_renderer: dict
 
     training: ContrastiveTrainingConfig
     wandb: ContrastiveWandbConfig
@@ -161,5 +177,16 @@ class ContrastiveConfig(BaseModel):
             "max_tokens": self.max_num_params,
             "proj_dim":   self.embedding_dim,
         }
+        # Renderer hidden_size must equal embedding_dim (transformer width).
+        # Other renderer fields (embedding_dim, image_size, image_channels,
+        # num_stroke_tokens, cond_dim) are injected at model-build time since
+        # they depend on the stroke dataset and the stroke embedder.
+        self.stroke_renderer = {
+            **self.stroke_renderer,
+            "hidden_size": self.embedding_dim,
+        }
+
+        if self.lambda_recon < 0:
+            raise ValueError(f"lambda_recon must be >= 0, got {self.lambda_recon}")
 
         return self

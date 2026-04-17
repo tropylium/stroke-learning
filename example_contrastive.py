@@ -14,6 +14,8 @@ from src.example_contrastive.run import ContrastiveRun
 from src.example_contrastive.setup import (
     embed_similarity_matrix,
     evaluate,
+    reconstruction_grid_figure,
+    sample_eval_views,
     similarity_grid_figure,
     train_epoch,
 )
@@ -42,7 +44,7 @@ def main(hydra_cfg: DictConfig) -> None:
     # Workers silence their root logger so all logger.info() calls below are
     # unconditional — output is simply swallowed on non-main processes.
     if accelerator.is_main_process:
-        run_dir = ContrastiveRun.setup_run_dir(cfg.name)
+        run_dir = ContrastiveRun.setup_run_dir(cfg.name, root=cfg.run_dir_root)
         logger = ContrastiveRun.setup_logging(run_dir)
     else:
         run_dir = None
@@ -83,6 +85,7 @@ def main(hydra_cfg: DictConfig) -> None:
         run.stroke_embedder,
         run.image_embedder,
         run.example_learner,
+        run.renderer,
         run.optimizer,
         run.train_loader,
         run.test_loader,
@@ -90,6 +93,7 @@ def main(hydra_cfg: DictConfig) -> None:
         run.stroke_embedder,
         run.image_embedder,
         run.example_learner,
+        run.renderer,
         run.optimizer,
         run.train_loader,
         run.test_loader,
@@ -101,13 +105,14 @@ def main(hydra_cfg: DictConfig) -> None:
         f"Dataset: {run.dataset.config.length} data points | "
         f"train={cfg.training.train_size}, test={cfg.training.test_size} | "
         f"num_examples={cfg.num_examples}, temperature={cfg.temperature}, "
-        f"loss_type={cfg.loss_type}"
+        f"loss_type={cfg.loss_type}, lambda_recon={cfg.lambda_recon}"
     )
     logger.info(f"Scheduler: {cfg.training.scheduler}  warmup: {cfg.training.warmup_epochs} epochs")
     logger.info(
         f"LRs — stroke_embedder={cfg.training.lr_stroke_embedder:.2e} | "
         f"image_embedder={cfg.training.lr_image_embedder:.2e} | "
-        f"example_learner={cfg.training.lr_example_learner:.2e}"
+        f"example_learner={cfg.training.lr_example_learner:.2e} | "
+        f"renderer={cfg.training.lr_renderer:.2e}"
     )
 
     # WandB — only initialise on the main process; workers use disabled mode.
@@ -122,7 +127,8 @@ def main(hydra_cfg: DictConfig) -> None:
         )
         total_params = sum(
             sum(p.numel() for p in m.parameters())
-            for m in [run.stroke_embedder, run.image_embedder, run.example_learner]
+            for m in [run.stroke_embedder, run.image_embedder,
+                      run.example_learner, run.renderer]
         )
         wandb.log({"model/total_params": total_params}, step=0)
     else:
@@ -130,13 +136,51 @@ def main(hydra_cfg: DictConfig) -> None:
         if cfg.wandb.disabled:
             logger.info("WandB disabled")
 
-    def _reduce(loss: float, pos_sim: float, neg_sim: float) -> tuple[float, float, float]:
+    def _reduce(metrics: dict[str, float]) -> dict[str, float]:
         """Average scalar metrics across all processes."""
         if accelerator.num_processes == 1:
-            return loss, pos_sim, neg_sim
-        t = torch.tensor([loss, pos_sim, neg_sim], device=device)
+            return metrics
+        keys = list(metrics.keys())
+        t = torch.tensor([metrics[k] for k in keys], device=device)
         t = accelerator.reduce(t, reduction="mean")
-        return t[0].item(), t[1].item(), t[2].item()
+        return {k: t[i].item() for i, k in enumerate(keys)}
+
+    def _run_evaluate(dataloader) -> dict[str, float]:
+        return _reduce(evaluate(
+            run.stroke_embedder,
+            run.image_embedder,
+            run.example_learner,
+            run.renderer,
+            dataloader,
+            device,
+            temperature=cfg.temperature,
+            lambda_recon=cfg.lambda_recon,
+            loss_type=cfg.loss_type,
+        ))
+
+    def _log_viz(dataset, tag: str, step: int) -> None:
+        """Render sim + reconstruction grids for a dataset and log to wandb."""
+        if cfg.wandb.disabled:
+            return
+        import matplotlib.pyplot as plt
+        eval_views = sample_eval_views(
+            run.stroke_embedder,
+            run.image_embedder,
+            run.example_learner,
+            dataset,
+            device,
+        )
+        sim, labels = embed_similarity_matrix(eval_views)
+        fig_sim = similarity_grid_figure(sim, labels, title=f"sim_grid/{tag}")
+        wandb.log({f"sim_grid/{tag}": wandb.Image(fig_sim)}, step=step)
+        plt.close(fig_sim)
+
+        fig_rec = reconstruction_grid_figure(
+            run.stroke_embedder, run.renderer, run.vae, eval_views,
+            title=f"reconstruction/{tag}",
+        )
+        wandb.log({f"reconstruction/{tag}": wandb.Image(fig_rec)}, step=step)
+        plt.close(fig_rec)
 
     # Training loop
     logger.info(f"Training for {cfg.training.epochs} epochs...")
@@ -144,71 +188,30 @@ def main(hydra_cfg: DictConfig) -> None:
 
         # Evaluation at epoch 0 gives an untrained baseline
         if epoch % cfg.wandb.test_interval == 0:
-            test_loss, test_pos_sim, test_neg_sim = _reduce(*evaluate(
-                run.stroke_embedder,
-                run.image_embedder,
-                run.example_learner,
-                run.test_loader,
-                device,
-                cfg.temperature,
-                loss_type=cfg.loss_type,
-            ))
-            log_dict: dict = {
-                "test_loss":    test_loss,
-                "test_pos_sim": test_pos_sim,
-                "test_neg_sim": test_neg_sim,
-            }
+            test = _run_evaluate(run.test_loader)
+            log_dict: dict = {f"test_{k}": v for k, v in test.items()}
 
-            unseen_loss = None
+            unseen = None
             if run.unseen_loader is not None:
-                unseen_loss, unseen_pos_sim, unseen_neg_sim = _reduce(*evaluate(
-                    run.stroke_embedder,
-                    run.image_embedder,
-                    run.example_learner,
-                    run.unseen_loader,
-                    device,
-                    cfg.temperature,
-                    loss_type=cfg.loss_type,
-                ))
-                log_dict["unseen_test_loss"]    = unseen_loss
-                log_dict["unseen_test_pos_sim"] = unseen_pos_sim
-                log_dict["unseen_test_neg_sim"] = unseen_neg_sim
+                unseen = _run_evaluate(run.unseen_loader)
+                log_dict.update({f"unseen_test_{k}": v for k, v in unseen.items()})
 
             wandb.log(log_dict, step=epoch)
 
-            if accelerator.is_main_process and not cfg.wandb.disabled:
-                import matplotlib.pyplot as plt
-                sim, labels = embed_similarity_matrix(
-                    run.stroke_embedder,
-                    run.image_embedder,
-                    run.example_learner,
-                    run.dataset,
-                    device,
-                )
-                fig = similarity_grid_figure(sim, labels, title="sim_grid/train")
-                wandb.log({"sim_grid/train": wandb.Image(fig)}, step=epoch)
-                plt.close(fig)
-
+            if accelerator.is_main_process:
+                _log_viz(run.dataset, "train", epoch)
                 if run.unseen_dataset is not None:
-                    sim_u, labels_u = embed_similarity_matrix(
-                        run.stroke_embedder,
-                        run.image_embedder,
-                        run.example_learner,
-                        run.unseen_dataset,
-                        device,
-                    )
-                    fig_u = similarity_grid_figure(sim_u, labels_u, title="sim_grid/unseen")
-                    wandb.log({"sim_grid/unseen": wandb.Image(fig_u)}, step=epoch)
-                    plt.close(fig_u)
+                    _log_viz(run.unseen_dataset, "unseen", epoch)
 
             unseen_suffix = (
-                f" | unseen_test_loss={unseen_loss:.6f}"
-                if unseen_loss is not None
-                else ""
+                f" | unseen_loss={unseen['loss']:.6f}" if unseen is not None else ""
             )
             logger.info(
                 f"Epoch {epoch}/{cfg.training.epochs} | "
-                f"test_loss={test_loss:.6f} pos_sim={test_pos_sim:.3f} neg_sim={test_neg_sim:.3f}"
+                f"test_loss={test['loss']:.6f} "
+                f"(c={test['loss_contrastive']:.4f}, r={test['loss_recon']:.4f}) "
+                f"pos/neg={test['pos_sim']:.3f}/{test['neg_sim']:.3f} "
+                f"img_pos/neg={test['img_pos_sim']:.3f}/{test['img_neg_sim']:.3f}"
                 f"{unseen_suffix}"
             )
 
@@ -216,14 +219,16 @@ def main(hydra_cfg: DictConfig) -> None:
             break
 
         run.dataset.update_epoch(epoch)
-        train_loss, train_pos_sim, train_neg_sim = _reduce(*train_epoch(
+        train = _reduce(train_epoch(
             run.stroke_embedder,
             run.image_embedder,
             run.example_learner,
+            run.renderer,
             run.train_loader,
             run.optimizer,
             device,
             temperature=cfg.temperature,
+            lambda_recon=cfg.lambda_recon,
             loss_type=cfg.loss_type,
             grad_clip=cfg.training.grad_clip,
         ))
@@ -235,58 +240,41 @@ def main(hydra_cfg: DictConfig) -> None:
                 "lr/stroke_embedder":  current_lrs[0],
                 "lr/image_embedder":   current_lrs[1],
                 "lr/example_learner":  current_lrs[2],
+                "lr/renderer":         current_lrs[3],
             }
         else:
             lr_log = {"lr": cfg.training.lr_example_learner}
 
         if epoch % cfg.wandb.log_interval == 0:
             wandb.log({
-                "train_loss":    train_loss,
-                "train_pos_sim": train_pos_sim,
-                "train_neg_sim": train_neg_sim,
+                **{f"train_{k}": v for k, v in train.items()},
                 **lr_log,
             }, step=epoch)
             logger.info(
                 f"Epoch {epoch}/{cfg.training.epochs} | "
-                f"train_loss={train_loss:.6f} pos_sim={train_pos_sim:.3f} neg_sim={train_neg_sim:.3f} | "
+                f"train_loss={train['loss']:.6f} "
+                f"(c={train['loss_contrastive']:.4f}, r={train['loss_recon']:.4f}) "
+                f"pos/neg={train['pos_sim']:.3f}/{train['neg_sim']:.3f} "
+                f"img_pos/neg={train['img_pos_sim']:.3f}/{train['img_neg_sim']:.3f} | "
                 f"lr_el={lr_log.get('lr/example_learner', lr_log.get('lr')):.2e}"
             )
 
     # Final evaluation and checkpoint
-    final_test_loss, final_pos_sim, final_neg_sim = _reduce(*evaluate(
-        run.stroke_embedder,
-        run.image_embedder,
-        run.example_learner,
-        run.test_loader,
-        device,
-        cfg.temperature,
-        loss_type=cfg.loss_type,
-    ))
-    final_log: dict = {
-        "model/final_test_loss": final_test_loss,
-        "model/final_pos_sim":   final_pos_sim,
-        "model/final_neg_sim":   final_neg_sim,
-    }
+    final = _run_evaluate(run.test_loader)
+    final_log: dict = {f"model/final_test_{k}": v for k, v in final.items()}
 
-    final_unseen_loss = None
+    final_unseen = None
     if run.unseen_loader is not None:
-        final_unseen_loss, final_unseen_pos_sim, final_unseen_neg_sim = _reduce(*evaluate(
-            run.stroke_embedder,
-            run.image_embedder,
-            run.example_learner,
-            run.unseen_loader,
-            device,
-            cfg.temperature,
-            loss_type=cfg.loss_type,
-        ))
-        final_log["model/final_unseen_test_loss"]    = final_unseen_loss
-        final_log["model/final_unseen_pos_sim"]      = final_unseen_pos_sim
-        final_log["model/final_unseen_neg_sim"] = final_unseen_neg_sim
+        final_unseen = _run_evaluate(run.unseen_loader)
+        final_log.update({f"model/final_unseen_test_{k}": v for k, v in final_unseen.items()})
 
     wandb.log(final_log, step=cfg.training.epochs)
-    if final_unseen_loss is not None:
-        logger.info(f"Final unseen test loss: {final_unseen_loss:.6f}")
-    logger.info(f"Final test loss: {final_test_loss:.6f}")
+    if final_unseen is not None:
+        logger.info(f"Final unseen test loss: {final_unseen['loss']:.6f}")
+    logger.info(
+        f"Final test loss={final['loss']:.6f} "
+        f"(c={final['loss_contrastive']:.4f}, r={final['loss_recon']:.4f})"
+    )
 
     # Checkpoint — filesystem write, main process only.
     if accelerator.is_main_process:
@@ -294,8 +282,12 @@ def main(hydra_cfg: DictConfig) -> None:
         run.stroke_embedder = accelerator.unwrap_model(run.stroke_embedder, keep_torch_compile=False)
         run.image_embedder  = accelerator.unwrap_model(run.image_embedder,  keep_torch_compile=False)
         run.example_learner = accelerator.unwrap_model(run.example_learner, keep_torch_compile=False)
-        run.save_checkpoint(epoch=cfg.training.epochs, test_loss=final_test_loss)
-        logger.info(f"Models saved to {run.run_dir}/final/{{stroke_embedder,image_embedder,example_learner}}/")
+        run.renderer        = accelerator.unwrap_model(run.renderer,        keep_torch_compile=False)
+        run.save_checkpoint(epoch=cfg.training.epochs, test_loss=final["loss"])
+        logger.info(
+            f"Models saved to {run.run_dir}/final/"
+            f"{{stroke_embedder,image_embedder,example_learner,stroke_renderer}}/"
+        )
 
     wandb.finish()
     logger.info(f"Done. All outputs at: {run.run_dir}")

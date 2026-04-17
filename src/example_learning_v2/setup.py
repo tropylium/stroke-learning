@@ -230,6 +230,18 @@ def _setup_stroke_renderer(
                 cond_dim=cond_dim,
                 state_dict=renderer.state_dict(),
             )
+        expected_size = ref_ds.config.image_size // 8
+        errors: list[str] = []
+        _check(errors, renderer.config.embedding_dim == stroke_emb.embedding_dim(),
+               f"  embedding_dim={renderer.config.embedding_dim} != stroke_embedder.embedding_dim()={stroke_emb.embedding_dim()}")
+        _check(errors, renderer.config.image_size == expected_size,
+               f"  image_size={renderer.config.image_size} != dataset latent size={expected_size}")
+        _check(errors, renderer.config.image_channels == LATENT_CHANNELS,
+               f"  image_channels={renderer.config.image_channels} != LATENT_CHANNELS={LATENT_CHANNELS}")
+        _check(errors, renderer.config.cond_dim == cond_dim,
+               f"  cond_dim={renderer.config.cond_dim} != example_learner.cond_dim={cond_dim}")
+        if errors:
+            raise ValueError("stroke_renderer_checkpoint mismatch:\n" + "\n".join(errors))
         return renderer.to(device)
     return build_stroke_renderer({
         **cfg.stroke_renderer,

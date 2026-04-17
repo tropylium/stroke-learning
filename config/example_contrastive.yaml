@@ -1,4 +1,6 @@
 defaults:
+  - image_embedder: latent_patch
+  - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -38,11 +40,26 @@ augments:
 # Seed for the dataset RNG.
 dataset_seed: 42
 
+# Parent directory under which the per-run directory is created:
+#   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+# Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs so
+# they don't pollute the canonical runs/ tree.
+run_dir_root: runs/example_contrastive
+
 # Contrastive loss variant: "supcon" (Supervised Contrastive, default) or "nt_xent".
 loss_type: supcon
 
 # Contrastive loss temperature.
 temperature: 0.07
+
+# Weight of the cross-view reconstruction loss added to the contrastive loss:
+#   total = contrastive + lambda_recon * MSE(renderer(params_b, z_a), latents_b)
+# Set to 0 to ablate reconstruction (renderer is still built but gets no
+# gradient, so the saved weights will be random).
+lambda_recon: 1.0
+
+# HuggingFace VAE model ID used to decode latent tensors for visualisation.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
 
 # Stroke embedder config. Only type and model-specific hyperparameters are
 # needed here — max_tokens, proj_dim, and num_stroke_params are injected
@@ -51,10 +68,11 @@ stroke_embedder:
   type: param_token
   num_freqs: 4
 
-# Image embedder config. embedding_dim is injected from the global embedding_dim.
-image_embedder:
-  type: latent_patch
-  patch_size: 4
+# Image embedder config is loaded from config/image_embedder/<type>.yaml via
+# the defaults list above (default: latent_patch). embedding_dim is injected
+# from the global embedding_dim at validation time; image_size and
+# image_channels are injected at model-build time from the stroke dataset's
+# latent size and the VAE channel count.
 
 # Example learner config. hidden_size, cond_dim, and num_examples are injected
 # from embedding_dim and num_examples automatically.
@@ -63,6 +81,11 @@ example_learner:
   num_layers: 4
   num_heads: 6
   dropout: 0.1
+
+# Stroke renderer config is loaded from config/stroke_renderer/<type>.yaml via
+# the defaults list above (default: dit_renderer). hidden_size is propagated
+# from embedding_dim; embedding_dim, image_size, image_channels,
+# num_stroke_tokens, and cond_dim are injected at build time.
 
 training:
   epochs: 200
@@ -94,6 +117,7 @@ training:
   lr_stroke_embedder: 1.0e-3
   lr_image_embedder:  1.0e-3
   lr_example_learner: 1.0e-3
+  lr_renderer:        1.0e-3
 
 wandb:
   disabled: false
