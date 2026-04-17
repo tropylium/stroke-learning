@@ -1,0 +1,27 @@
+type: conv_stem
+
+# image_size and image_channels are injected at build time from the stroke
+# dataset (latent image size) and the VAE (4 channels). Values listed here
+# are placeholders matching the default 256px / SD-VAE configuration.
+image_size: 32
+image_channels: 4
+
+# Total downsampling factor applied by the conv stem; must be a power of 2.
+# num_tokens = (image_size // patch_size)². The stem contains log2(patch_size)
+# stride-2 conv layers.
+#   patch_size=8 → 3 stride-2 convs → 4×4 = 16 tokens (coarse; fast).
+#   patch_size=4 → 2 stride-2 convs → 8×8 = 64 tokens (finer spatial detail).
+patch_size: 8
+
+# Hidden channel width used throughout the stride-2 conv stack. The final 1×1
+# conv projects this to embedding_dim. Typical values: 32–96.
+stem_channels: 64
+
+# Kernel size for stride-2 convs (positive and odd).
+kernel_size: 3
+
+# num_tokens is auto-computed as (image_size // patch_size)² — do not set manually.
+
+# Output embedding dimension (propagated from the task's embedding_dim at
+# validation time — shown here as a placeholder default).
+embedding_dim: 384
