@@ -44,6 +44,8 @@ def setup_datasets(
     cfg: ExampleLearningV2Config,
     logger: logging.Logger,
     device: torch.device,
+    batch_size: int | None = None,
+    seed_hash: int | None = None,
 ) -> tuple[ExampleLearningV2Dataset, DataLoader, DataLoader]:
     """Load stroke datasets and build separate train/test DataLoaders.
 
@@ -51,6 +53,10 @@ def setup_datasets(
     cfg.training.stroke_train_fraction: the first fraction is used for
     training, the remainder exclusively for test evaluation.  This prevents
     the renderer from memorising test strokes seen during training.
+
+    batch_size defaults to cfg.training.batch_size and should be set to the
+    per-process batch size in multi-GPU runs.  seed_hash should be set to
+    accelerator.process_index so each process generates distinct samples.
     """
     stroke_datasets = [
         StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
@@ -87,6 +93,7 @@ def setup_datasets(
             stroke_ranges=train_ranges,
         ),
         logger=logger,
+        seed_hash=seed_hash,
     )
     test_dataset = ExampleLearningV2Dataset(
         ExampleLearningV2DatasetConfig(
@@ -96,14 +103,12 @@ def setup_datasets(
             stroke_ranges=test_ranges,
         ),
         logger=logger,
+        seed_hash=seed_hash,
     )
 
-    train_loader = DataLoader(
-        train_dataset, batch_size=cfg.training.batch_size, shuffle=True,
-    )
-    test_loader = DataLoader(
-        test_dataset, batch_size=cfg.training.batch_size,
-    )
+    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    train_loader = DataLoader(train_dataset, batch_size=bs, shuffle=True)
+    test_loader  = DataLoader(test_dataset,  batch_size=bs)
     return train_dataset, train_loader, test_loader
 
 
@@ -111,6 +116,7 @@ def setup_unseen_loader(
     cfg: ExampleLearningV2Config,
     logger: logging.Logger,
     device: torch.device,
+    batch_size: int | None = None,
 ) -> DataLoader | None:
     """Build an evaluation DataLoader for unseen strokes, or return None.
 
@@ -136,7 +142,8 @@ def setup_unseen_loader(
         stroke_weights=unseen_weights,
     )
     unseen_dataset = ExampleLearningV2Dataset(dataset_cfg, logger=logger)
-    return DataLoader(unseen_dataset, batch_size=cfg.training.batch_size)
+    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    return DataLoader(unseen_dataset, batch_size=bs)
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +370,15 @@ def _forward(
     example_params: torch.Tensor,    # (B, E, max_num_params, 4)
     query_params: torch.Tensor,      # (B, Q, max_num_params, 4)
     zero_cond: bool = False,
-) -> torch.Tensor:                   # (B*Q, C, H, W)
+    return_cond: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    """Single forward pass: embed examples → cond → render queries.
+
+    Returns:
+        preds: (B*Q, C, H, W)
+        cond:  (B, cond_dim) — only if return_cond=True.  None when zero_cond=True
+               (the learner is skipped and no cond vector is produced).
+    """
     B, E = example_latents.shape[:2]
     Q = query_params.shape[1]
 
@@ -373,7 +388,8 @@ def _forward(
     if zero_cond:
         # Pass cond=None so the renderer uses its internal zero-conditioning path,
         # bypassing cond_proj entirely. This matches cond=None inference exactly.
-        return renderer(q_tokens, cond=None)
+        preds = renderer(q_tokens, cond=None)
+        return (preds, None) if return_cond else preds
 
     # Embed example images: (B*E, C, H, W) → (B*E, I, D) → (B, E, I, D)
     img_tokens = image_embedder(example_latents.flatten(0, 1)).unflatten(0, (B, E))
@@ -388,12 +404,66 @@ def _forward(
     cond_expanded = cond.unsqueeze(1).expand(-1, Q, -1).flatten(0, 1)
 
     # Render: (B*Q, T, D) × (B*Q, cond_dim) → (B*Q, C, H, W)
-    return renderer(q_tokens, cond=cond_expanded)
+    preds = renderer(q_tokens, cond=cond_expanded)
+    return (preds, cond) if return_cond else preds
+
+
+# ---------------------------------------------------------------------------
+# Auxiliary single-view SupCon loss on the learner's cond vector
+# ---------------------------------------------------------------------------
+
+def _supcon_single_view(
+    z: torch.Tensor,            # (B, D) — one cond vector per batch item
+    stroke_idx: torch.Tensor,   # (B,)   — integer stroke type labels
+    temperature: float,
+) -> tuple[torch.Tensor, float, float]:
+    """Single-view Supervised Contrastive loss (Khosla et al., 2020).
+
+    Every item serves simultaneously as anchor and as positive/negative for every
+    other item.  Items sharing ``stroke_idx`` are positives; items with different
+    ``stroke_idx`` are negatives.  No second view is sampled — this relies on the
+    batch containing multiple items per stroke class, which is guaranteed by the
+    v2 dataset's per-item stroke sampling.
+
+    Rows with no positives (e.g. a singleton class in the batch) are dropped
+    from the loss average so they contribute nothing and don't introduce bias.
+
+    Returns:
+        loss:     scalar tensor (differentiable; zero-valued tensor if no row has
+                  a positive, so gradient is defined).
+        pos_sim:  mean cosine similarity of positive pairs (diagnostic, detached).
+        neg_sim:  mean cosine similarity of negative pairs (diagnostic, detached).
+    """
+    B = z.shape[0]
+    z = F.normalize(z, dim=1)               # (B, D)
+    sim_raw = z @ z.T                       # (B, B)
+
+    self_mask = torch.eye(B, dtype=torch.bool, device=z.device)
+    pos_mask = (stroke_idx.unsqueeze(0) == stroke_idx.unsqueeze(1)) & ~self_mask
+
+    with torch.no_grad():
+        neg_mask = ~self_mask & ~pos_mask
+        pos_sim = sim_raw[pos_mask].mean().item() if pos_mask.any() else 0.0
+        neg_sim = sim_raw[neg_mask].mean().item() if neg_mask.any() else 0.0
+
+    sim = sim_raw / temperature
+    log_denom = torch.logsumexp(sim.masked_fill(self_mask, float("-inf")), dim=1)
+    log_prob  = sim - log_denom.unsqueeze(1)
+
+    n_pos = pos_mask.sum(dim=1).clamp(min=1)
+    loss_per_row = -(log_prob * pos_mask).sum(dim=1) / n_pos
+    has_pos = pos_mask.any(dim=1)
+    loss = loss_per_row[has_pos].mean() if has_pos.any() else z.sum() * 0.0
+
+    return loss, pos_sim, neg_sim
 
 
 # ---------------------------------------------------------------------------
 # Train / evaluate
 # ---------------------------------------------------------------------------
+
+_METRIC_KEYS = ("loss", "loss_contrastive", "pos_sim", "neg_sim")
+
 
 def train_epoch(
     stroke_embedder: nn.Module,
@@ -403,14 +473,35 @@ def train_epoch(
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
+    temperature: float,
+    lambda_contrastive: float,
     grad_clip: float = 1.0,
-) -> float:
+) -> dict[str, float]:
+    """Run one training epoch.
+
+    Objective per step (what is actually backpropagated):
+        total = MSE(renderer(q, z), q_target)
+              + lambda_contrastive * SupCon(z, stroke_idx)
+
+    When lambda_contrastive == 0, the SupCon term is skipped entirely (no
+    extra compute) and the objective reduces to the original pure-recon v2
+    loss.  SupCon metrics are still reported as zeros for consistency.
+
+    Note: ``loss`` in the returned dict always reports the reconstruction term
+    only, so runs with and without the contrastive auxiliary are directly
+    comparable on that scalar.  ``loss_contrastive`` is logged separately.
+
+    Returns a dict with per-epoch averages of:
+        loss (recon only), loss_contrastive, pos_sim, neg_sim.
+    """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.train()
 
-    total_loss = 0.0
+    totals = {k: 0.0 for k in _METRIC_KEYS}
+
     for batch in dataloader:
-        _, example_latents, example_params, query_latents, query_params = batch
+        stroke_idx, example_latents, example_params, query_latents, query_params = batch
+        stroke_idx      = stroke_idx.to(device)
         example_latents = example_latents.to(device)
         example_params  = example_params.to(device)
         query_latents   = query_latents.to(device)
@@ -418,11 +509,25 @@ def train_epoch(
 
         optimizer.zero_grad()
 
-        preds   = _forward(stroke_embedder, image_embedder, example_learner, renderer,
-                           example_latents, example_params, query_params)
-        targets = query_latents.flatten(0, 1)
-        loss    = F.mse_loss(preds, targets)
-        loss.backward()
+        preds, cond = _forward(
+            stroke_embedder, image_embedder, example_learner, renderer,
+            example_latents, example_params, query_params,
+            return_cond=True,
+        )
+        targets    = query_latents.flatten(0, 1)
+        loss_recon = F.mse_loss(preds, targets)
+
+        if lambda_contrastive > 0.0:
+            loss_c, pos_sim, neg_sim = _supcon_single_view(
+                cond, stroke_idx, temperature,
+            )
+            total = loss_recon + lambda_contrastive * loss_c
+            loss_c_val = loss_c.item()
+        else:
+            total = loss_recon
+            loss_c_val, pos_sim, neg_sim = 0.0, 0.0, 0.0
+
+        total.backward()
 
         if grad_clip > 0:
             all_params = (
@@ -434,9 +539,14 @@ def train_epoch(
             torch.nn.utils.clip_grad_norm_(all_params, grad_clip)
 
         optimizer.step()
-        total_loss += loss.item()
 
-    return total_loss / len(dataloader)
+        totals["loss"]             += loss_recon.item()
+        totals["loss_contrastive"] += loss_c_val
+        totals["pos_sim"]          += pos_sim
+        totals["neg_sim"]          += neg_sim
+
+    n = len(dataloader)
+    return {k: v / n for k, v in totals.items()}
 
 
 @torch.no_grad()
@@ -447,47 +557,76 @@ def evaluate(
     renderer: nn.Module,
     dataloader: DataLoader,
     device: torch.device,
+    temperature: float,
+    lambda_contrastive: float,
     vae: Any = None,
     vis_batch_size: int | None = None,
     zero_cond: bool = False,
-) -> tuple[float, "wandb.Image | None", "wandb.Image | None"]:
+) -> tuple[dict[str, float], "wandb.Image | None", "wandb.Image | None"]:
     """Evaluate all batches; optionally produce two wandb visualisation grids.
 
-    When vis_batch_size and vae are provided, returns two grids built from the
-    last test batch (n = min(vis_batch_size, batch_size) rows each):
+    Mirrors ``train_epoch`` but without any backward / optimizer step. Returns
+    a metric dict with the same keys as train_epoch plus optional visualisation
+    grids from the last batch.  As in train_epoch, ``loss`` reports the
+    reconstruction term only (for direct comparability against pure-recon v2
+    runs) — the contrastive term is reported separately.
+
+    When ``zero_cond=True``, the conditioning vector from the example learner is
+    replaced with zeros before passing to the renderer (measures how much the
+    renderer depends on cond).  SupCon cannot be computed in this mode — cond
+    is not produced — so contrastive metrics are returned as zeros and only
+    ``loss`` is meaningful.
+
+    When ``vis_batch_size`` and ``vae`` are provided, returns two grids built
+    from the last test batch (n = min(vis_batch_size, batch_size) rows each):
 
     examples_grid  — n rows × num_examples columns of decoded example images.
     queries_grid   — n rows × 2*num_query columns, alternating
                      [gt_q0 | pred_q0 | gt_q1 | pred_q1 | …].
-
-    When zero_cond=True, the conditioning vector from the example learner is
-    replaced with zeros before passing to the renderer, measuring how much the
-    renderer relies on the conditioning signal.
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
 
-    total_loss = 0.0
+    totals = {k: 0.0 for k in _METRIC_KEYS}
     last_batch: tuple | None = None
 
     for batch in dataloader:
-        _, example_latents, example_params, query_latents, query_params = batch
+        stroke_idx, example_latents, example_params, query_latents, query_params = batch
+        stroke_idx      = stroke_idx.to(device)
         example_latents = example_latents.to(device)
         example_params  = example_params.to(device)
         query_latents   = query_latents.to(device)
         query_params    = query_params.to(device)
 
-        preds   = _forward(stroke_embedder, image_embedder, example_learner, renderer,
-                           example_latents, example_params, query_params,
-                           zero_cond=zero_cond)
-        targets = query_latents.flatten(0, 1)
-        total_loss += F.mse_loss(preds, targets).item()
+        preds, cond = _forward(
+            stroke_embedder, image_embedder, example_learner, renderer,
+            example_latents, example_params, query_params,
+            zero_cond=zero_cond,
+            return_cond=True,
+        )
+        targets    = query_latents.flatten(0, 1)
+        loss_recon = F.mse_loss(preds, targets)
+
+        if lambda_contrastive > 0.0 and cond is not None:
+            loss_c, pos_sim, neg_sim = _supcon_single_view(
+                cond, stroke_idx, temperature,
+            )
+            loss_c_val = loss_c.item()
+        else:
+            loss_c_val, pos_sim, neg_sim = 0.0, 0.0, 0.0
+
+        totals["loss"]             += loss_recon.item()
+        totals["loss_contrastive"] += loss_c_val
+        totals["pos_sim"]          += pos_sim
+        totals["neg_sim"]          += neg_sim
+
         last_batch = (example_latents, query_latents, preds)
 
-    avg_loss = total_loss / len(dataloader)
+    n = len(dataloader)
+    metrics = {k: v / n for k, v in totals.items()}
 
     if vis_batch_size is None or vae is None or last_batch is None:
-        return avg_loss, None, None
+        return metrics, None, None
 
     example_latents, query_latents, preds = last_batch
     n = min(vis_batch_size, example_latents.shape[0])
@@ -525,7 +664,7 @@ def evaluate(
         caption="alternating columns: gt_q0 | pred_q0 | gt_q1 | pred_q1 | …",
     )
 
-    return avg_loss, examples_img, queries_img
+    return metrics, examples_img, queries_img
 
 
 # ---------------------------------------------------------------------------

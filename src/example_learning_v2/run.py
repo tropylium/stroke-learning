@@ -99,10 +99,18 @@ class ExampleLearningV2Run:
         return logger
 
     @classmethod
-    def setup_run_dir(cls, name: str = "") -> Path:
-        """Create and return a timestamped run directory under runs/example_learning_v2/."""
+    def setup_run_dir(
+        cls,
+        name: str = "",
+        root: str | Path = "runs/example_learning_v2",
+    ) -> Path:
+        """Create and return a timestamped run directory under ``root``.
+
+        ``root`` may be overridden to a scratch location (e.g. preflight
+        tempdir) so that smoke runs don't pollute the canonical runs/ tree.
+        """
         now = datetime.now()
-        date_dir = Path("runs") / "example_learning_v2" / now.strftime("%Y-%m-%d")
+        date_dir = Path(root) / now.strftime("%Y-%m-%d")
         date_dir.mkdir(parents=True, exist_ok=True)
         label = name if name else "untitled"
         run_dir = date_dir / f"{now.strftime('%H-%M-%S')}_{label}"
@@ -116,15 +124,20 @@ class ExampleLearningV2Run:
         device: torch.device,
         run_dir: Path,
         logger: logging.Logger | None = None,
+        batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ExampleLearningV2Run":
         """Start a fresh run from a config.
 
         run_dir must already exist — create it with setup_run_dir() and
         call setup_logging(run_dir) before constructing the run.
+
+        batch_size / seed_hash should be set to the per-process batch size
+        and accelerator.process_index when launched under Accelerate.
         """
         log = logger or _NULL_LOGGER
         log.info(f"Run directory: {run_dir}")
-        return cls._init(cfg, device, run_dir, log)
+        return cls._init(cfg, device, run_dir, log, batch_size=batch_size, seed_hash=seed_hash)
 
     @classmethod
     def from_checkpoint(
@@ -258,10 +271,14 @@ class ExampleLearningV2Run:
         device: torch.device,
         run_dir: Path,
         log: logging.Logger,
+        batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ExampleLearningV2Run":
         """Shared construction body used by new()."""
-        dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
-        unseen_loader = setup_unseen_loader(cfg, log, device)
+        dataset, train_loader, test_loader = setup_datasets(
+            cfg, log, device, batch_size=batch_size, seed_hash=seed_hash,
+        )
+        unseen_loader = setup_unseen_loader(cfg, log, device, batch_size=batch_size)
 
         stroke_embedder, image_embedder, example_learner, renderer = setup_models(
             cfg, dataset.config.stroke_datasets, log, device
@@ -272,9 +289,8 @@ class ExampleLearningV2Run:
             cfg, stroke_embedder, image_embedder, example_learner, renderer
         )
 
-        with open(run_dir / "config.yaml", "w") as f:
-            yaml.dump(cfg.model_dump(), f)
-        log.info(f"Config saved to {run_dir / 'config.yaml'}")
+        # Note: config.yaml persistence is the caller's responsibility so that
+        # multi-process launches can write it only on the main process.
 
         return cls(
             cfg=cfg,

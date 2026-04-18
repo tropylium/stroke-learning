@@ -58,6 +58,16 @@ augments:
 # Seed for the dataset RNG.
 dataset_seed: 42
 
+# Temperature for the single-view SupCon auxiliary loss on the learner's cond
+# vector.  Matches example_contrastive's default.
+temperature: 0.07
+
+# Parent directory under which the per-run directory is created:
+#   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+# Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs so
+# they don't pollute the canonical runs/ tree.
+run_dir_root: runs/example_learning_v2
+
 # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
@@ -94,6 +104,10 @@ training:
   # Gradient clipping (0 = disabled).
   grad_clip: 1.0
 
+  # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
+  # Speeds up training significantly after a one-time warm-up compilation.
+  compile: true
+
   train_size: 9000
   test_size: 1000
 
@@ -110,6 +124,13 @@ training:
   # Number of epochs to keep the example learner frozen when loading from a
   # pretrained checkpoint.  Ignored (and must be 0) when training from scratch.
   example_learner_freeze_epochs: 0
+
+  # Weight on the single-view SupCon auxiliary loss applied to the learner's
+  # cond vector.  Default 1.0 matches example_contrastive's auxiliary-term
+  # scaling and empirically avoids the posterior-collapse attractor where the
+  # renderer ignores the cond signal.  Set to 0.0 to recover the pure-recon
+  # v2 baseline (scientific control / ablation).
+  lambda_contrastive: 1.0
 
 wandb:
   disabled: false

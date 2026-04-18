@@ -29,6 +29,10 @@ class TrainingConfig(BaseModel):
     test_size: int
     grad_clip: float = 1.0
 
+    # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
+    # Speeds up training after a one-time warm-up compilation.
+    compile: bool = False
+
     # Per-module learning rates — all default to the same value for easy tuning.
     lr_stroke_embedder: float = 1e-4
     lr_image_embedder: float = 1e-4
@@ -45,6 +49,16 @@ class TrainingConfig(BaseModel):
     # validated to be 0 when training from scratch.  After this many epochs
     # the learner is unfrozen and trained normally at lr_example_learner.
     example_learner_freeze_epochs: int = 0
+
+    # Weight on the single-view SupCon auxiliary loss applied to the learner's
+    # cond vector (stroke_idx = class label; positives share a stroke type
+    # within the batch).  The total objective is
+    #     loss = MSE(renderer(q, z), q_target) + lambda_contrastive * SupCon(z)
+    # Default 1.0 matches example_contrastive's auxiliary-term scaling and,
+    # empirically, is needed to avoid the posterior-collapse attractor where
+    # the renderer learns to ignore the cond vector. Set to 0.0 to recover
+    # the pure-recon v2 baseline (for ablations / scientific control).
+    lambda_contrastive: float = 1.0
 
 
 class WandbConfig(BaseModel):
@@ -120,6 +134,16 @@ class ExampleLearningV2Config(BaseModel):
 
     # Seed for the ExampleLearningV2Dataset RNG.
     dataset_seed: int = 42
+
+    # Temperature for the single-view SupCon auxiliary loss on the learner's
+    # cond vector.  Matches example_contrastive's default.
+    temperature: float = 0.07
+
+    # Parent directory under which the per-run directory is created:
+    #   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+    # Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs
+    # so they don't pollute the canonical runs/ tree.
+    run_dir_root: str = "runs/example_learning_v2"
 
     # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
     vae_model_id: str = "stabilityai/sd-vae-ft-mse"
