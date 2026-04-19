@@ -2,6 +2,8 @@ from .config import ContrastiveConfig, ContrastiveTrainingConfig, ContrastiveWan
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
 from .run import ContrastiveRun
 from .setup import (
+    cross_pool_neg_sim,
+    cross_pool_similarity_matrix,
     embed_similarity_matrix,
     evaluate,
     make_optimizer_scheduler,
@@ -23,6 +25,8 @@ __all__ = [
     "ContrastiveDataset",
     "ContrastiveDatasetConfig",
     "ContrastiveRun",
+    "cross_pool_neg_sim",
+    "cross_pool_similarity_matrix",
     "embed_similarity_matrix",
     "evaluate",
     "make_optimizer_scheduler",

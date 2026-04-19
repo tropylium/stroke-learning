@@ -91,8 +91,10 @@ def setup_datasets(
     )
 
     bs = batch_size if batch_size is not None else cfg.training.batch_size
-    train_loader = DataLoader(train_dataset, batch_size=bs, shuffle=True)
-    test_loader  = DataLoader(test_dataset,  batch_size=bs)
+    train_loader = DataLoader(
+        train_dataset, batch_size=bs, shuffle=True, drop_last=True
+    )
+    test_loader = DataLoader(test_dataset, batch_size=bs, drop_last=True)
     return train_dataset, train_loader, test_loader
 
 
@@ -104,8 +106,12 @@ def setup_unseen_loader(
 ) -> tuple["ContrastiveDataset | None", "DataLoader | None"]:
     """Build an evaluation dataset + DataLoader for unseen strokes.
 
-    Returns (None, None) when unseen strokes are not configured or when fewer
-    than 2 unseen types are provided (contrastive loss requires >= 2 types).
+    Returns (None, None) only when no unseen strokes are configured.  A single
+    unseen stroke type is allowed via ``allow_single_type=True`` on the
+    dataset config — within-batch contrastive "negatives" in that case are
+    degenerate (``unseen_neg_sim`` collapses to 0) but the cross-pool metric
+    (``unseen_neg_sim_vs_train``) and the unseen row of the rectangular sim
+    grid remain meaningful.
     """
     if not cfg.unseen_stroke_dataset_dirs:
         return None, None
@@ -116,11 +122,11 @@ def setup_unseen_loader(
     ]
     if len(unseen_stroke_datasets) < 2:
         logger.warning(
-            "unseen_stroke_dataset_dirs has fewer than 2 stroke types — "
-            "contrastive loss requires at least 2 types. "
-            "Unseen evaluation will be skipped."
+            "unseen_stroke_dataset_dirs has only %d stroke type — within-batch "
+            "unseen_neg_sim will be 0; cross-pool unseen_neg_sim_vs_train is "
+            "still computed.",
+            len(unseen_stroke_datasets),
         )
-        return None, None
 
     unseen_weights = cfg.unseen_stroke_weights if cfg.unseen_stroke_weights else None
     dataset_cfg = ContrastiveDatasetConfig(
@@ -131,10 +137,11 @@ def setup_unseen_loader(
         seed=cfg.dataset_seed,
         augments=cfg.augments,
         stroke_weights=unseen_weights,
+        allow_single_type=True,
     )
     unseen_dataset = ContrastiveDataset(dataset_cfg, logger=logger)
     bs = batch_size if batch_size is not None else cfg.training.batch_size
-    return unseen_dataset, DataLoader(unseen_dataset, batch_size=bs)
+    return unseen_dataset, DataLoader(unseen_dataset, batch_size=bs, drop_last=True)
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +321,7 @@ def supcon_loss(
     z_b: torch.Tensor,          # (B, D) — embeddings for view B
     stroke_idx: torch.Tensor,   # (B,)   — integer stroke type labels
     temperature: float,
-) -> tuple[torch.Tensor, float, float]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Supervised Contrastive Loss (Khosla et al., 2020).
 
     Concatenates both views into a single (2B, D) sequence and treats all
@@ -322,10 +329,15 @@ def supcon_loss(
     This eliminates false negatives that arise in NT-Xent when multiple items
     of the same stroke type happen to appear in the same batch.
 
+    All branching is done with masked sums and ``clamp(min=1)`` on the
+    denominators so the entire function is sync-free (no ``.item()`` / no
+    ``if tensor.any()``).  Callers must treat ``pos_sim`` / ``neg_sim`` as
+    device scalar tensors.
+
     Returns:
         loss:     scalar tensor (differentiable)
-        pos_sim:  mean cosine similarity of positive pairs (diagnostic, detached)
-        neg_sim:  mean cosine similarity of negative pairs (diagnostic, detached)
+        pos_sim:  mean cosine similarity of positive pairs (device scalar, detached)
+        neg_sim:  mean cosine similarity of negative pairs (device scalar, detached)
     """
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
@@ -335,12 +347,15 @@ def supcon_loss(
 
     self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
     pos_mask  = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask  # (2B, 2B)
+    neg_mask  = ~self_mask & ~pos_mask
 
     # ── Diagnostics ─────────────────────────────────────────────────────
+    # Device-side masked means; no host sync.
     with torch.no_grad():
-        neg_mask = ~self_mask & ~pos_mask
-        pos_sim = sim_raw[pos_mask].mean().item() if pos_mask.any() else 0.0
-        neg_sim = sim_raw[neg_mask].mean().item() if neg_mask.any() else 0.0
+        pos_mask_f = pos_mask.float()
+        neg_mask_f = neg_mask.float()
+        pos_sim = (sim_raw * pos_mask_f).sum() / pos_mask_f.sum().clamp(min=1.0)
+        neg_sim = (sim_raw * neg_mask_f).sum() / neg_mask_f.sum().clamp(min=1.0)
 
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
@@ -350,12 +365,16 @@ def supcon_loss(
     # log-prob of each positive: sim[i,p] - log_denom[i]
     log_prob = sim - log_denom.unsqueeze(1)   # (2B, 2B)
 
-    # Mean log-prob over positives per row; rows with no positives contribute 0
-    n_pos = pos_mask.sum(dim=1).clamp(min=1)
+    # Mean log-prob over positives per row; rows with no positives contribute 0.
+    n_pos_int = pos_mask.sum(dim=1)
+    n_pos = n_pos_int.clamp(min=1)
     loss_per_row = -(log_prob * pos_mask).sum(dim=1) / n_pos
-    # Mask out rows that had no positives (so they don't bias the mean)
-    has_pos = pos_mask.any(dim=1)
-    loss = loss_per_row[has_pos].mean() if has_pos.any() else z.sum() * 0.0
+
+    # Bias-correct the row mean: weight each row by whether it has any positive,
+    # then divide by the number of valid rows (clamped ≥ 1 to stay sync-free).
+    # When all rows are empty this cleanly returns 0 via 0 / 1.
+    row_weight = (n_pos_int > 0).to(loss_per_row.dtype)
+    loss = (loss_per_row * row_weight).sum() / row_weight.sum().clamp(min=1.0)
 
     return loss, pos_sim, neg_sim
 
@@ -364,38 +383,41 @@ def nt_xent_loss(
     z_a: torch.Tensor,   # (B, D) — embeddings for view A
     z_b: torch.Tensor,   # (B, D) — embeddings for view B
     temperature: float,
-) -> tuple[torch.Tensor, float, float]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normalised temperature-scaled cross-entropy loss (SimCLR / NT-Xent).
 
     For each of the B items the positive pair is the other view of the same
     stroke type (z_a[i] ↔ z_b[i]).  All 2(B-1) remaining embeddings in the
     concatenated batch are treated as negatives.
 
+    Diagnostics are computed via masked sums and returned as device scalar
+    tensors so the function is fully sync-free.
+
     Returns:
         loss:     scalar tensor (differentiable)
-        pos_sim:  mean cosine similarity of positive pairs (diagnostic, detached)
-        neg_sim:  mean cosine similarity of negative pairs (diagnostic, detached)
+        pos_sim:  mean cosine similarity of positive pairs (device scalar, detached)
+        neg_sim:  mean cosine similarity of negative pairs (device scalar, detached)
     """
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
 
     sim_raw = z @ z.T       # (2B, 2B) — raw cosine similarities
 
+    self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
+    pos_mask  = torch.zeros(2 * B, 2 * B, dtype=torch.bool, device=z.device)
+    pos_mask[:B, B:] = torch.eye(B, dtype=torch.bool, device=z.device)
+    pos_mask[B:, :B] = torch.eye(B, dtype=torch.bool, device=z.device)
+    neg_mask = ~self_mask & ~pos_mask
+
     # ── Diagnostics (no temperature, detached from graph) ──────────────
     with torch.no_grad():
-        # Positive pairs: (i, i+B) for i in 0..B-1 (and their transposes).
-        pos_sim = sim_raw[:B, B:].diagonal().mean().item()
-
-        # Negative pairs: everything except the diagonal and positive entries.
-        self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
-        pos_mask  = torch.zeros(2 * B, 2 * B, dtype=torch.bool, device=z.device)
-        pos_mask[:B, B:] = torch.eye(B, dtype=torch.bool, device=z.device)
-        pos_mask[B:, :B] = torch.eye(B, dtype=torch.bool, device=z.device)
-        neg_sim = sim_raw[~self_mask & ~pos_mask].mean().item()
+        pos_mask_f = pos_mask.float()
+        neg_mask_f = neg_mask.float()
+        pos_sim = (sim_raw * pos_mask_f).sum() / pos_mask_f.sum().clamp(min=1.0)
+        neg_sim = (sim_raw * neg_mask_f).sum() / neg_mask_f.sum().clamp(min=1.0)
 
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
-    self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
     sim = sim.masked_fill(self_mask, float("-inf"))
 
     labels = (torch.arange(2 * B, device=z.device) + B) % (2 * B)
@@ -449,61 +471,15 @@ def _all_gather_with_grad(
 
 
 # ---------------------------------------------------------------------------
-# Pre-pool image-embedder probe
-# ---------------------------------------------------------------------------
-
-@torch.no_grad()
-def _pre_pool_similarity(
-    image_embedder: nn.Module,
-    latents_a: torch.Tensor,     # (B, E, C, H, W)
-    latents_b: torch.Tensor,     # (B, E, C, H, W)
-    stroke_idx: torch.Tensor,    # (B,)
-) -> tuple[float, float]:
-    """Cosine similarity between mean-pooled image-embedder outputs.
-
-    Probes whether the image embedder *alone* separates stroke classes before
-    the example_learner sees the tokens. Mean-pool over patches is the "dumb
-    baseline" pooling; if within-class sim ≫ across-class sim here, the
-    example_learner is not bottlenecked by the image embedder. If within-class
-    and across-class are close, a richer image encoder (e.g. ConvStem or a full
-    conv encoder with auxiliary reconstruction) is potentially worth adding.
-
-    Computed on the local batch only; per-process averages are reduced across
-    GPUs by the caller. Mean-pooling makes this the semantically-dumbest
-    possible read-out so any signal is a lower bound on what the embedder
-    preserves.
-
-    Each example inherits the batch's stroke_idx; view A and view B are
-    concatenated so the effective sample size is 2 · B · E.
-
-    Returns (pos_sim, neg_sim) as Python floats.
-    """
-    B, E = latents_a.shape[:2]
-
-    flat = torch.cat([latents_a, latents_b], dim=0).flatten(0, 1)  # (2BE, C, H, W)
-    tokens = image_embedder(flat)                                  # (2BE, N, D)
-    emb = F.normalize(tokens.mean(dim=1), dim=-1)                  # (2BE, D)
-
-    # stroke_idx -> [s0]*E, [s1]*E, ..., [s_{B-1}]*E, repeated for both views.
-    labels = stroke_idx.repeat_interleave(E).repeat(2)             # (2BE,)
-
-    sim = emb @ emb.T                                              # (2BE, 2BE)
-    self_mask = torch.eye(emb.shape[0], dtype=torch.bool, device=emb.device)
-    pos_mask = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask
-    neg_mask = ~self_mask & ~pos_mask
-    pos_sim = sim[pos_mask].mean().item() if pos_mask.any() else 0.0
-    neg_sim = sim[neg_mask].mean().item() if neg_mask.any() else 0.0
-    return pos_sim, neg_sim
-
-
-# ---------------------------------------------------------------------------
 # Train / evaluate
 # ---------------------------------------------------------------------------
 
 _METRIC_KEYS = (
-    "loss", "loss_contrastive", "loss_recon",
-    "pos_sim", "neg_sim",
-    "img_pos_sim", "img_neg_sim",
+    "loss",
+    "loss_contrastive",
+    "loss_recon",
+    "pos_sim",
+    "neg_sim",
 )
 
 
@@ -513,7 +489,7 @@ def _contrastive_loss(
     stroke_idx: torch.Tensor,
     temperature: float,
     loss_type: str,
-) -> tuple[torch.Tensor, float, float]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if loss_type == "supcon":
         return supcon_loss(z_a, z_b, stroke_idx, temperature)
     return nt_xent_loss(z_a, z_b, temperature)
@@ -531,6 +507,7 @@ def train_epoch(
     lambda_recon: float,
     loss_type: str = "supcon",
     grad_clip: float = 1.0,
+    profiler: "torch.profiler.profile | None" = None,
 ) -> dict[str, float]:
     """Run one training epoch.
 
@@ -543,13 +520,19 @@ def train_epoch(
     single-GPU equivalence of the negative pool), while reconstruction uses the
     local z's only — each GPU reconstructs its own view-B / view-A targets.
 
+    If ``profiler`` is supplied, ``profiler.step()`` is called at the end of
+    every iteration so the profiler's schedule can advance.  The caller is
+    responsible for starting / stopping the profile context.
+
     Returns a dict with per-epoch averages of:
         loss, loss_contrastive, loss_recon, pos_sim, neg_sim
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.train()
 
-    totals = {k: 0.0 for k in _METRIC_KEYS}
+    # Accumulate metrics as device tensors so no host sync happens per step.
+    # A single ``.item()`` per metric is done at the end of the epoch.
+    totals = {k: torch.zeros((), device=device) for k in _METRIC_KEYS}
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
@@ -579,11 +562,6 @@ def train_epoch(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
         )
 
-        # Pre-pool image-embedder probe (bottleneck diagnostic, local batch).
-        img_pos_sim, img_neg_sim = _pre_pool_similarity(
-            image_embedder, va_latents, vb_latents, stroke_idx,
-        )
-
         loss = loss_c + lambda_recon * loss_recon
         loss.backward()
 
@@ -598,16 +576,18 @@ def train_epoch(
 
         optimizer.step()
 
-        totals["loss"]             += loss.item()
-        totals["loss_contrastive"] += loss_c.item()
-        totals["loss_recon"]       += loss_recon.item()
-        totals["pos_sim"]          += pos_sim
-        totals["neg_sim"]          += neg_sim
-        totals["img_pos_sim"]      += img_pos_sim
-        totals["img_neg_sim"]      += img_neg_sim
+        with torch.no_grad():
+            totals["loss"]             += loss.detach()
+            totals["loss_contrastive"] += loss_c.detach()
+            totals["loss_recon"]       += loss_recon.detach()
+            totals["pos_sim"]          += pos_sim
+            totals["neg_sim"]          += neg_sim
+
+        if profiler is not None:
+            profiler.step()
 
     n = len(dataloader)
-    return {k: v / n for k, v in totals.items()}
+    return {k: (v / n).item() for k, v in totals.items()}
 
 
 @torch.no_grad()
@@ -630,7 +610,7 @@ def evaluate(
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
 
-    totals = {k: 0.0 for k in _METRIC_KEYS}
+    totals = {k: torch.zeros((), device=device) for k in _METRIC_KEYS}
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
@@ -656,62 +636,79 @@ def evaluate(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
         )
 
-        img_pos_sim, img_neg_sim = _pre_pool_similarity(
-            image_embedder, va_latents, vb_latents, stroke_idx,
-        )
-
         loss = loss_c + lambda_recon * loss_recon
 
-        totals["loss"]             += loss.item()
-        totals["loss_contrastive"] += loss_c.item()
-        totals["loss_recon"]       += loss_recon.item()
+        totals["loss"]             += loss.detach()
+        totals["loss_contrastive"] += loss_c.detach()
+        totals["loss_recon"]       += loss_recon.detach()
         totals["pos_sim"]          += pos_sim
         totals["neg_sim"]          += neg_sim
-        totals["img_pos_sim"]      += img_pos_sim
-        totals["img_neg_sim"]      += img_neg_sim
 
     n = len(dataloader)
-    return {k: v / n for k, v in totals.items()}
+    return {k: (v / n).item() for k, v in totals.items()}
 
 
 # ---------------------------------------------------------------------------
 # Similarity grid visualisation
 # ---------------------------------------------------------------------------
 
+
 def similarity_grid_figure(
-    sim: np.ndarray,      # (R, C) cosine-similarity matrix
-    labels: list[str],    # K tick labels (shared for rows=view A, cols=view B)
+    sim: np.ndarray,  # (R, C) cosine-similarity matrix
+    labels: list[str],  # R row labels (view A stroke types)
+    col_labels: list[str] | None = None,  # C col labels (defaults to ``labels``)
+    col_split: int | None = None,  # draw vertical separator after this col
     title: str = "Cosine similarity",
+    x_label: str = "view B",
+    y_label: str = "view A",
 ) -> Figure:
     """Render a cosine-similarity matrix as a labelled heatmap.
 
-    Rows correspond to view-A embeddings and columns to view-B embeddings,
-    so the diagonal is the positive-pair similarity for each stroke type.
+    Supports both square (K × K) grids — rows = view A, cols = view B — and
+    rectangular grids where rows and columns are drawn from different pools
+    (e.g. unseen-vs-(unseen ∪ train)). Pass ``col_labels`` and optionally
+    ``col_split`` to draw a vertical separator between two column groups.
 
     Args:
-        sim:    (K, K) numpy array of cosine similarities in [-1, 1].
-        labels: Tick labels for stroke types (applied to both axes).
-        title:  Figure title.
+        sim:        (R, C) numpy array of cosine similarities in [-1, 1].
+        labels:     Tick labels for rows (R entries).  Also used for columns
+                    when ``col_labels`` is None (symmetric case).
+        col_labels: Tick labels for columns (C entries).  Defaults to
+                    ``labels`` for the symmetric K × K case.
+        col_split:  Optional column index at which to draw a vertical dashed
+                    separator (useful to visually distinguish two column
+                    groups in a rectangular grid).
+        title:      Figure title.
+        x_label:    X-axis label (default "view B").
+        y_label:    Y-axis label (default "view A").
 
     Returns:
         A matplotlib Figure.  The caller is responsible for closing it
         (``plt.close(fig)``) after use.
     """
-    N = len(labels)
-    fig = Figure(figsize=(max(4, N * 0.9), max(4, N * 0.9)))
+    R = len(labels)
+    if col_labels is None:
+        col_labels = labels
+    C = len(col_labels)
+
+    # Keep cells roughly square by scaling the figure to the matrix shape.
+    fig = Figure(figsize=(max(4, C * 0.9), max(4, R * 0.9)))
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(1, 1, 1)
-    im = ax.imshow(sim, vmin=-1.0, vmax=1.0, cmap="RdBu_r")
-    ax.set_xticks(range(N))
-    ax.set_yticks(range(N))
-    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+    im = ax.imshow(sim, vmin=-1.0, vmax=1.0, cmap="RdBu_r", aspect="equal")
+    ax.set_xticks(range(C))
+    ax.set_yticks(range(R))
+    ax.set_xticklabels(col_labels, rotation=45, ha="right", fontsize=8)
     ax.set_yticklabels(labels, fontsize=8)
-    ax.set_xlabel("view B", fontsize=9)
-    ax.set_ylabel("view A", fontsize=9)
-    for i in range(N):
-        for j in range(N):
+    ax.set_xlabel(x_label, fontsize=9)
+    ax.set_ylabel(y_label, fontsize=9)
+    for i in range(R):
+        for j in range(C):
             ax.text(j, i, f"{sim[i, j]:.2f}", ha="center", va="center",
                     fontsize=6, color="black")
+    if col_split is not None and 0 < col_split < C:
+        # Vertical dashed separator between column groups.
+        ax.axvline(col_split - 0.5, color="black", linestyle="--", linewidth=1.0)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     ax.set_title(title)
     fig.tight_layout()
@@ -794,6 +791,60 @@ def embed_similarity_matrix(
     zb = F.normalize(eval_views["z_b"], dim=1)   # (K, D)
     sim = (za @ zb.T).detach().cpu().numpy()     # (K, K)
     return sim, list(eval_views["labels"])
+
+
+def cross_pool_similarity_matrix(
+    primary_views: dict[str, Any],  # e.g. unseen eval_views
+    secondary_views: dict[str, Any],  # e.g. train eval_views
+) -> tuple[np.ndarray, list[str], list[str], int]:
+    """Rectangular (K_primary) × (K_primary + K_secondary) similarity matrix.
+
+    Columns are concatenated:
+        [0 : K_primary)              — view B of the primary pool (intra-pool)
+        [K_primary : K_primary+K_sec)— view A of the secondary pool (cross-pool)
+
+    The left block is the usual square sim grid for the primary pool (its
+    diagonal carries positive-pair similarity); the right block shows how
+    each primary-pool type relates to every secondary-pool type.
+
+    Returns:
+        sim:        (K_primary, K_primary + K_secondary) numpy array.
+        row_labels: K_primary row labels (primary stroke types).
+        col_labels: K_primary + K_secondary col labels (primary first, then
+                    secondary).
+        col_split:  index at which primary columns end — pass to
+                    ``similarity_grid_figure`` as ``col_split`` to draw the
+                    visual separator.
+    """
+    za_p = F.normalize(primary_views["z_a"], dim=1)  # (K_p, D)
+    zb_p = F.normalize(primary_views["z_b"], dim=1)  # (K_p, D)
+    za_s = F.normalize(secondary_views["z_a"], dim=1)  # (K_s, D)
+
+    left = za_p @ zb_p.T  # (K_p, K_p)
+    right = za_p @ za_s.T  # (K_p, K_s)
+    sim = torch.cat([left, right], dim=1).detach().cpu().numpy()
+
+    row_labels = list(primary_views["labels"])
+    col_labels = list(primary_views["labels"]) + list(secondary_views["labels"])
+    col_split = len(row_labels)
+    return sim, row_labels, col_labels, col_split
+
+
+def cross_pool_neg_sim(
+    primary_views: dict[str, Any],
+    secondary_views: dict[str, Any],
+) -> float:
+    """Mean cosine similarity between primary view A and secondary view A.
+
+    Since primary (e.g. unseen) and secondary (e.g. train) stroke types are
+    disjoint by construction, every (primary, secondary) pair is a
+    different-class pair — so the mean across all K_primary × K_secondary
+    pairs is the cross-pool "negative" similarity, with no label filtering
+    required.
+    """
+    za_p = F.normalize(primary_views["z_a"], dim=1)  # (K_p, D)
+    za_s = F.normalize(secondary_views["z_a"], dim=1)  # (K_s, D)
+    return (za_p @ za_s.T).mean().item()
 
 
 # ---------------------------------------------------------------------------

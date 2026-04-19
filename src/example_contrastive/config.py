@@ -32,6 +32,12 @@ class ContrastiveTrainingConfig(BaseModel):
     # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
     compile: bool = False
 
+    # When true, run a single torch.profiler-wrapped training epoch (with a
+    # wait/warmup/active schedule) and exit.  Writes the chrome trace to
+    # <run_dir>/profile/.  Intended for diagnostic runs only — combine with
+    # a small training.train_size so the active window covers real work.
+    profile: bool = False
+
     # Fraction of each underlying stroke dataset reserved for training.
     stroke_train_fraction: float = 0.9
 
@@ -60,7 +66,9 @@ class ContrastiveConfig(BaseModel):
 
     name: str = ""
 
-    # Stroke names resolved to strokes/{name}.
+    # Stroke names resolved to strokes/{name}.  This is the sole source of
+    # truth for which strokes the run uses; ``stroke_dataset_dirs`` is a
+    # derived read-only property (see below).
     strokes: list[str] = []
 
     # Optional sampling weights, one per entry in strokes (any positive values,
@@ -72,12 +80,6 @@ class ContrastiveConfig(BaseModel):
 
     # Optional sampling weights for unseen strokes (same conventions).
     unseen_strokes_ratio: list[float] = []
-
-    # Resolved at validation time — do not set manually.
-    stroke_dataset_dirs: list[str] = []
-    stroke_weights: list[float] = []
-    unseen_stroke_dataset_dirs: list[str] = []
-    unseen_stroke_weights: list[float] = []
 
     # Number of support examples per view.
     # Propagated to example_learner.num_examples automatically.
@@ -137,19 +139,41 @@ class ContrastiveConfig(BaseModel):
     training: ContrastiveTrainingConfig
     wandb: ContrastiveWandbConfig
 
+    # ------------------------------------------------------------------
+    # Derived read-only properties.  These are intentionally NOT Pydantic
+    # fields so they do not appear in serialised YAML; ``strokes`` and
+    # ``strokes_ratio`` remain the single source of truth across save/load.
+    # ------------------------------------------------------------------
+
+    @property
+    def stroke_dataset_dirs(self) -> list[str]:
+        return [f"strokes/{s}" for s in self.strokes]
+
+    @property
+    def unseen_stroke_dataset_dirs(self) -> list[str]:
+        return [f"strokes/{s}" for s in self.unseen_strokes]
+
+    @property
+    def stroke_weights(self) -> list[float]:
+        return _normalise_ratio(
+            self.strokes_ratio, len(self.strokes), "strokes_ratio"
+        )
+
+    @property
+    def unseen_stroke_weights(self) -> list[float]:
+        return _normalise_ratio(
+            self.unseen_strokes_ratio,
+            len(self.unseen_strokes),
+            "unseen_strokes_ratio",
+        )
+
     @model_validator(mode="after")
     def _validate(self):
         if not self.strokes:
             raise ValueError("At least one stroke must be specified via 'strokes'.")
-        self.stroke_dataset_dirs = [f"strokes/{s}" for s in self.strokes]
-        self.stroke_weights = _normalise_ratio(self.strokes_ratio, len(self.strokes), "strokes_ratio")
-        self.strokes = []        # consumed — prevent double-resolution on reload
-        self.strokes_ratio = []  # consumed
-
-        self.unseen_stroke_dataset_dirs = [f"strokes/{s}" for s in self.unseen_strokes]
-        self.unseen_stroke_weights = _normalise_ratio(self.unseen_strokes_ratio, len(self.unseen_strokes), "unseen_strokes_ratio")
-        self.unseen_strokes = []        # consumed
-        self.unseen_strokes_ratio = []  # consumed
+        # Trigger ratio validation eagerly (raises on bad lengths / signs / zero-sum).
+        _ = self.stroke_weights
+        _ = self.unseen_stroke_weights
 
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")

@@ -1,5 +1,5 @@
 defaults:
-  - image_embedder: latent_patch
+  - image_embedder: conv_stem
   - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
@@ -104,7 +104,12 @@ training:
 
   # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
   # Speeds up training significantly after a one-time warm-up compilation.
-  compile: false
+  compile: true
+
+  # Wrap one training epoch in torch.profiler and exit.  Trace is written to
+  # <run_dir>/profile/.  Pair with small train_size (~1500) so the profiler's
+  # wait(5)+warmup(5)+active(10) window doesn't run for the whole epoch.
+  profile: false
 
   train_size: 9000
   test_size: 1000

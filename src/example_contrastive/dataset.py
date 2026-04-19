@@ -47,14 +47,27 @@ class ContrastiveDatasetConfig(BaseModel):
     # If None, all datasets are sampled uniformly.
     stroke_weights: list[float] | None = None
 
+    # When True, allow constructing the dataset with a single stroke type.
+    # Training requires >= 2 types (NT-Xent / SupCon needs within-batch
+    # negatives), but eval-only uses — e.g. an unseen-stroke evaluation
+    # dataset used purely for cross-pool metrics against a separate training
+    # pool — can tolerate a single type since the within-batch negatives are
+    # not used in isolation.  Defaults to False to keep training safe.
+    allow_single_type: bool = False
+
     @model_validator(mode="after")
     def _validate(self):
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
-        if len(self.stroke_datasets) < 2:
+        min_types = 1 if self.allow_single_type else 2
+        if len(self.stroke_datasets) < min_types:
             raise ValueError(
-                "ContrastiveDataset requires at least 2 stroke datasets so that "
-                "the NT-Xent loss has meaningful negatives within each batch."
+                f"ContrastiveDataset requires at least {min_types} stroke "
+                f"dataset(s); got {len(self.stroke_datasets)}. "
+                "For training, >= 2 types are needed so NT-Xent/SupCon has "
+                "meaningful within-batch negatives; pass allow_single_type=True "
+                "for eval-only datasets that don't use within-batch negatives "
+                "in isolation."
             )
         if self.stroke_ranges is not None:
             if len(self.stroke_ranges) != len(self.stroke_datasets):
