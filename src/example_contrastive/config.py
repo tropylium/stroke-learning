@@ -171,6 +171,17 @@ class ContrastiveConfig(BaseModel):
     # Temperature for the contrastive loss (both supcon and nt_xent).
     temperature: float = 0.07
 
+    # Controls how ``recon_only`` strokes interact with the contrastive loss:
+    #   False (default): fully excluded — neither anchor rows nor negative
+    #                    candidates.  The recon-only embedding is shaped only
+    #                    by the reconstruction gradient.
+    #   True           : excluded as anchors only; still appear as negative
+    #                    candidates for contrastive rows (extra hard
+    #                    negatives).  Their embeddings receive contrastive
+    #                    gradient indirectly via other rows' softmax.
+    # Only the (r, r) pair is always excluded regardless of mode.
+    recon_as_negatives: bool = False
+
     # Weights of the two loss terms:
     #   total = lambda_contrastive * contrastive + lambda_recon * recon
     # Set either to 0 to ablate that term.  Note that with lambda_contrastive=0

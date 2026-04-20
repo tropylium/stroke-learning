@@ -362,12 +362,38 @@ def _reconstruct_cross_view(
     return pred, latents_flat
 
 
+def _row_col_valid(
+    contrastive_mask: torch.Tensor | None,
+    B: int,
+    device: torch.device,
+    recon_as_negatives: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Derive per-sample (2B,) row/column validity masks from a (B,) mask.
+
+    * ``row_valid`` — who can anchor a contrastive row (always contrastive-only).
+    * ``col_valid`` — who appears as a softmax candidate.  Under
+      ``recon_as_negatives=True`` this is all-ones so recon columns survive
+      as negatives for contrastive rows.
+    """
+    if contrastive_mask is None:
+        ones = torch.ones(2 * B, dtype=torch.bool, device=device)
+        return ones, ones
+    doubled = torch.cat([contrastive_mask, contrastive_mask], dim=0)
+    col_valid = (
+        torch.ones(2 * B, dtype=torch.bool, device=device)
+        if recon_as_negatives
+        else doubled
+    )
+    return doubled, col_valid
+
+
 def supcon_loss(
     z_a: torch.Tensor,          # (B, D) — embeddings for view A
     z_b: torch.Tensor,          # (B, D) — embeddings for view B
     stroke_idx: torch.Tensor,   # (B,)   — integer stroke type labels
     temperature: float,
     contrastive_mask: torch.Tensor | None = None,  # (B,) bool
+    recon_as_negatives: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Supervised Contrastive Loss (Khosla et al., 2020).
 
@@ -376,11 +402,21 @@ def supcon_loss(
     This eliminates false negatives that arise in NT-Xent when multiple items
     of the same stroke type happen to appear in the same batch.
 
-    When ``contrastive_mask`` is provided, masked-out samples are excluded
-    from the loss graph on BOTH axes — they neither anchor a row nor serve
-    as a negative/positive candidate for any other row.  Used to keep
-    recon-only strokes out of the contrastive geometry while they still
-    flow through the encoder for rendering.
+    When ``contrastive_mask`` is provided, the loss is restricted along two
+    independent axes:
+
+      * rows (anchors): only contrastive samples can anchor a row.  Recon
+        rows receive no gradient via supcon regardless of
+        ``recon_as_negatives`` because same-label positives are all recon
+        (so ``n_pos == 0`` → row zeroed).
+      * columns (candidates):
+          - ``recon_as_negatives=False`` (default): recon columns are
+            dropped from the softmax denominator entirely — recon samples
+            are invisible to the contrastive graph.
+          - ``recon_as_negatives=True``: recon columns remain in the
+            denominator as additional hard negatives for contrastive rows.
+            Their embeddings still receive gradient through those rows'
+            softmax paths.
 
     All branching is done with masked sums and ``clamp(min=1)`` on the
     denominators so the entire function is sync-free (no ``.item()`` / no
@@ -395,16 +431,12 @@ def supcon_loss(
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
     labels = torch.cat([stroke_idx, stroke_idx], dim=0)     # (2B,)
-    valid = (
-        torch.cat([contrastive_mask, contrastive_mask], dim=0)
-        if contrastive_mask is not None
-        else torch.ones(2 * B, dtype=torch.bool, device=z.device)
-    )
+    row_valid, col_valid = _row_col_valid(contrastive_mask, B, z.device, recon_as_negatives)
 
     sim_raw = z @ z.T   # (2B, 2B) raw cosine similarities
 
     self_mask  = torch.eye(2 * B, dtype=torch.bool, device=z.device)
-    valid_pair = valid.unsqueeze(0) & valid.unsqueeze(1)
+    valid_pair = row_valid.unsqueeze(1) & col_valid.unsqueeze(0)
     pos_mask   = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask & valid_pair
     neg_mask   = ~self_mask & ~pos_mask & valid_pair
 
@@ -419,7 +451,7 @@ def supcon_loss(
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
     # Candidates per row: non-self AND not masked out.
-    candidate_mask = valid.unsqueeze(0) & ~self_mask
+    candidate_mask = col_valid.unsqueeze(0) & ~self_mask
     log_denom = torch.logsumexp(sim.masked_fill(~candidate_mask, float("-inf")), dim=1)
 
     # log-prob of each positive: sim[i,p] - log_denom[i]
@@ -434,7 +466,7 @@ def supcon_loss(
     # nan_to_num handles the (rare) case where a row has zero valid
     # candidates so log_denom = -inf → log_prob = +inf; in that case the
     # row's pos_mask is also empty (0 * inf = nan), so we sanitise to 0.
-    row_weight = ((n_pos_int > 0) & valid).to(loss_per_row.dtype)
+    row_weight = ((n_pos_int > 0) & row_valid).to(loss_per_row.dtype)
     loss_per_row = torch.nan_to_num(loss_per_row, nan=0.0, posinf=0.0, neginf=0.0)
     loss = (loss_per_row * row_weight).sum() / row_weight.sum().clamp(min=1.0)
 
@@ -446,6 +478,7 @@ def nt_xent_loss(
     z_b: torch.Tensor,   # (B, D) — embeddings for view B
     temperature: float,
     contrastive_mask: torch.Tensor | None = None,  # (B,) bool
+    recon_as_negatives: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normalised temperature-scaled cross-entropy loss (SimCLR / NT-Xent).
 
@@ -453,8 +486,9 @@ def nt_xent_loss(
     stroke type (z_a[i] ↔ z_b[i]).  All 2(B-1) remaining embeddings in the
     concatenated batch are treated as negatives.
 
-    When ``contrastive_mask`` is provided, masked-out samples are excluded
-    on both axes (see ``supcon_loss`` for the semantics).
+    ``contrastive_mask`` / ``recon_as_negatives`` follow the same semantics
+    as in :func:`supcon_loss` — recon rows never anchor, and recon columns
+    are either dropped (default) or retained as negatives.
 
     Diagnostics are computed via masked sums and returned as device scalar
     tensors so the function is fully sync-free.
@@ -466,11 +500,7 @@ def nt_xent_loss(
     """
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
-    valid = (
-        torch.cat([contrastive_mask, contrastive_mask], dim=0)
-        if contrastive_mask is not None
-        else torch.ones(2 * B, dtype=torch.bool, device=z.device)
-    )
+    row_valid, col_valid = _row_col_valid(contrastive_mask, B, z.device, recon_as_negatives)
 
     sim_raw = z @ z.T       # (2B, 2B) — raw cosine similarities
 
@@ -478,7 +508,7 @@ def nt_xent_loss(
     pair_mask = torch.zeros(2 * B, 2 * B, dtype=torch.bool, device=z.device)
     pair_mask[:B, B:] = torch.eye(B, dtype=torch.bool, device=z.device)
     pair_mask[B:, :B] = torch.eye(B, dtype=torch.bool, device=z.device)
-    valid_pair = valid.unsqueeze(0) & valid.unsqueeze(1)
+    valid_pair = row_valid.unsqueeze(1) & col_valid.unsqueeze(0)
     pos_mask = pair_mask & valid_pair
     neg_mask = ~self_mask & ~pair_mask & valid_pair
 
@@ -492,16 +522,16 @@ def nt_xent_loss(
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
     # Invalid columns are excluded from the softmax; self is already excluded.
-    candidate_mask = valid.unsqueeze(0) & ~self_mask
+    candidate_mask = col_valid.unsqueeze(0) & ~self_mask
     sim = sim.masked_fill(~candidate_mask, float("-inf"))
 
     labels = (torch.arange(2 * B, device=z.device) + B) % (2 * B)
 
-    # Per-row loss so we can weight by ``valid`` without contaminating the
-    # mean with invalid rows whose positive candidate is also invalid.
+    # Per-row loss so we can weight by ``row_valid`` without contaminating
+    # the mean with rows whose positive candidate is masked out.
     per_row_loss = F.cross_entropy(sim, labels, reduction="none")
     per_row_loss = torch.nan_to_num(per_row_loss, nan=0.0, posinf=0.0, neginf=0.0)
-    row_weight = valid.to(per_row_loss.dtype)
+    row_weight = row_valid.to(per_row_loss.dtype)
     loss = (per_row_loss * row_weight).sum() / row_weight.sum().clamp(min=1.0)
 
     return loss, pos_sim, neg_sim
@@ -580,10 +610,13 @@ def _contrastive_loss(
     temperature: float,
     loss_type: str,
     contrastive_mask: torch.Tensor | None = None,
+    recon_as_negatives: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if loss_type == "supcon":
-        return supcon_loss(z_a, z_b, stroke_idx, temperature, contrastive_mask)
-    return nt_xent_loss(z_a, z_b, temperature, contrastive_mask)
+        return supcon_loss(
+            z_a, z_b, stroke_idx, temperature, contrastive_mask, recon_as_negatives,
+        )
+    return nt_xent_loss(z_a, z_b, temperature, contrastive_mask, recon_as_negatives)
 
 
 def train_epoch(
@@ -602,6 +635,7 @@ def train_epoch(
     renderer_subsample: float = 1.0,
     profiler: "torch.profiler.profile | None" = None,
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
+    recon_as_negatives: bool = False,
 ) -> dict[str, float]:
     """Run one training epoch.
 
@@ -676,6 +710,7 @@ def train_epoch(
         )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
+            recon_as_negatives=recon_as_negatives,
         )
 
         loss = lambda_contrastive * loss_c + lambda_recon * loss_recon
@@ -719,6 +754,7 @@ def evaluate(
     lambda_recon: float,
     loss_type: str = "supcon",
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
+    recon_as_negatives: bool = False,
 ) -> dict[str, float]:
     """Compute mean losses + similarity diagnostics over all batches.
 
@@ -760,6 +796,7 @@ def evaluate(
         )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
+            recon_as_negatives=recon_as_negatives,
         )
 
         loss = lambda_contrastive * loss_c + lambda_recon * loss_recon

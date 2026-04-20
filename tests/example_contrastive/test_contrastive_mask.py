@@ -137,3 +137,71 @@ class TestMaskedGradients:
 
     def test_nt_xent(self):
         self._check(nt_xent_loss, with_labels=False)
+
+
+# ── recon_as_negatives=True ─────────────────────────────────────────────────
+
+class TestReconAsNegatives:
+    """Weaker masking: recon columns survive as negatives for contrastive rows."""
+
+    def test_recon_anchors_still_zeroed_supcon(self):
+        # A batch where half the strokes are recon-only.  Their rows must
+        # never contribute to the loss; the only difference between the
+        # modes is whether recon columns appear in the denominator.
+        z_a, z_b, idx = _batch(B=8, n_types=4, seed=4)
+        mask = torch.tensor([1, 1, 0, 0, 1, 1, 0, 0], dtype=torch.bool)
+
+        # Base: the 4 contrastive samples on their own.
+        keep = mask
+        base_loss, _, _ = supcon_loss(
+            z_a[keep], z_b[keep], idx[keep], TEMPERATURE,
+        )
+
+        # Strict mode must match base exactly: recon samples are invisible.
+        strict_loss, _, _ = supcon_loss(
+            z_a, z_b, idx, TEMPERATURE,
+            contrastive_mask=mask, recon_as_negatives=False,
+        )
+        assert torch.allclose(base_loss, strict_loss, atol=1e-5)
+
+        # Weaker mode: recon columns enter the denominator as negatives, so
+        # the contrastive rows' loss generally differs from the base.
+        weak_loss, _, _ = supcon_loss(
+            z_a, z_b, idx, TEMPERATURE,
+            contrastive_mask=mask, recon_as_negatives=True,
+        )
+        assert torch.isfinite(weak_loss)
+        assert not torch.allclose(base_loss, weak_loss, atol=1e-3)
+
+    def test_recon_anchors_still_zeroed_nt_xent(self):
+        z_a, z_b, _ = _batch(B=8, n_types=4, seed=5)
+        mask = torch.tensor([1, 1, 0, 0, 1, 1, 0, 0], dtype=torch.bool)
+
+        base_loss, _, _ = nt_xent_loss(z_a[mask], z_b[mask], TEMPERATURE)
+        strict_loss, _, _ = nt_xent_loss(
+            z_a, z_b, TEMPERATURE, contrastive_mask=mask, recon_as_negatives=False,
+        )
+        weak_loss, _, _ = nt_xent_loss(
+            z_a, z_b, TEMPERATURE, contrastive_mask=mask, recon_as_negatives=True,
+        )
+        assert torch.allclose(base_loss, strict_loss, atol=1e-5)
+        assert torch.isfinite(weak_loss)
+        assert not torch.allclose(base_loss, weak_loss, atol=1e-3)
+
+    def test_recon_columns_receive_gradient_supcon(self):
+        # Under weaker masking, recon-only samples should receive gradient
+        # via their appearance in other rows' softmax denominators.
+        z_a, z_b, idx = _batch(B=8, n_types=4, seed=6)
+        z_a.requires_grad_(True)
+        z_b.requires_grad_(True)
+        mask = torch.tensor([1, 1, 0, 0, 1, 1, 0, 0], dtype=torch.bool)
+
+        loss, _, _ = supcon_loss(
+            z_a, z_b, idx, TEMPERATURE,
+            contrastive_mask=mask, recon_as_negatives=True,
+        )
+        loss.backward()
+
+        recon_rows = ~mask
+        assert z_a.grad[recon_rows].abs().sum() > 0
+        assert z_b.grad[recon_rows].abs().sum() > 0
