@@ -1,20 +1,37 @@
 from typing import Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
-def _normalise_ratio(ratio: list[float], n: int, field: str) -> list[float]:
-    """Normalise a ratio list to sum to 1, or return [] for uniform sampling."""
-    if not ratio:
+class StrokeEntry(BaseModel):
+    """Per-stroke metadata in ``strokes`` / ``unseen_strokes``.
+
+    YAML accepts either the dict form (``{name: foo, weight: 2}``) or the
+    string shorthand (``foo``, equivalent to ``{name: foo}``).  Additional
+    per-stroke flags (e.g. recon-only) will be added as future fields here
+    rather than as new top-level parallel lists.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: str
+    weight: float = Field(default=1.0, ge=0.0)
+
+
+def _derive_weights(weights: list[float], field: str) -> list[float]:
+    """Normalise per-stroke weights to sum to 1; return [] if all equal.
+
+    An empty list signals "no weights" to downstream ContrastiveDataset
+    (uniform sampling), avoiding an unnecessary WeightedRandomSampler.
+    """
+    if not weights:
         return []
-    if len(ratio) != n:
-        raise ValueError(f"{field} has {len(ratio)} entries but strokes has {n}.")
-    if any(r < 0 for r in ratio):
-        raise ValueError(f"{field} must contain only non-negative values.")
-    total = sum(ratio)
+    total = sum(weights)
     if total == 0:
-        raise ValueError(f"{field} must not sum to zero.")
-    return [r / total for r in ratio]
+        raise ValueError(f"{field} weights must not sum to zero.")
+    if all(w == weights[0] for w in weights):
+        return []
+    return [w / total for w in weights]
 
 
 class ContrastiveTrainingConfig(BaseModel):
@@ -32,6 +49,28 @@ class ContrastiveTrainingConfig(BaseModel):
     # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
     compile: bool = False
 
+    # DataLoader worker count.  The stroke datasets live on CPU (see setup.py)
+    # so __getitem__ is pure-CPU work and benefits from parallel workers.
+    # Workers are re-forked each epoch (persistent_workers=False) so the
+    # main-process ``update_epoch`` call propagates via COW fork.
+    num_workers: int = 2
+
+    # Fraction of the (B * num_examples) rendering tasks to randomly sample
+    # each step before feeding the renderer.  Reduces renderer compute (which
+    # dominates at current model sizes) at the cost of gradient noise on the
+    # renderer's weights.  Sampling is done over the flattened batch×examples
+    # axis after view-A is chosen as conditioning, so each step still covers
+    # a diverse mixture of stroke types.  Value in (0, 1]; 1.0 disables.
+    # Only applies in train_epoch; evaluate always renders the full set so
+    # reconstruction loss metrics stay stable.
+    renderer_subsample: float = Field(default=1.0, gt=0.0, le=1.0)
+
+    # When true, run a single torch.profiler-wrapped training epoch (with a
+    # wait/warmup/active schedule) and exit.  Writes the chrome trace to
+    # <run_dir>/profile/.  Intended for diagnostic runs only — combine with
+    # a small training.train_size so the active window covers real work.
+    profile: bool = False
+
     # Fraction of each underlying stroke dataset reserved for training.
     stroke_train_fraction: float = 0.9
 
@@ -39,6 +78,7 @@ class ContrastiveTrainingConfig(BaseModel):
     lr_stroke_embedder: float = 1e-4
     lr_image_embedder: float = 1e-4
     lr_example_learner: float = 1e-4
+    lr_renderer: float = 1e-4
 
 
 class ContrastiveWandbConfig(BaseModel):
@@ -53,30 +93,33 @@ class ContrastiveWandbConfig(BaseModel):
     log_interval: int = 1
     test_interval: int = 20
 
+    # Number of (original, reconstruction) example pairs shown per stroke type
+    # in the reconstruction grid.  Clamped at runtime to the number of examples
+    # actually available (``num_examples`` in view B), so setting this higher
+    # than ``num_examples`` is harmless.
+    vis_batch_size: int = Field(default=3, ge=1)
+
 
 class ContrastiveConfig(BaseModel):
     model_config = {"extra": "ignore"}
 
     name: str = ""
 
-    # Stroke names resolved to strokes/{name}.
-    strokes: list[str] = []
+    # Stroke catalogue.  Each entry is a StrokeEntry (see above); string
+    # shorthand ``- foo`` is accepted and normalised to ``{name: foo}``.
+    # ``stroke_dataset_dirs`` / ``stroke_weights`` are derived read-only
+    # properties (see below).
+    strokes: list[StrokeEntry] = []
 
-    # Optional sampling weights, one per entry in strokes (any positive values,
-    # automatically normalised to sum to 1). Defaults to uniform if omitted.
+    # Optional unseen-stroke evaluation set — same schema as ``strokes``.
+    unseen_strokes: list[StrokeEntry] = []
+
+    # Legacy: parallel per-stroke sampling weights.  Preserved for backward
+    # compat with older configs; folded into ``strokes[i].weight`` at load
+    # time (see ``_fold_legacy_ratios`` below).  Prefer inline ``weight:`` on
+    # each stroke entry in new configs.
     strokes_ratio: list[float] = []
-
-    # Unseen stroke evaluation (optional).
-    unseen_strokes: list[str] = []
-
-    # Optional sampling weights for unseen strokes (same conventions).
     unseen_strokes_ratio: list[float] = []
-
-    # Resolved at validation time — do not set manually.
-    stroke_dataset_dirs: list[str] = []
-    stroke_weights: list[float] = []
-    unseen_stroke_dataset_dirs: list[str] = []
-    unseen_stroke_weights: list[float] = []
 
     # Number of support examples per view.
     # Propagated to example_learner.num_examples automatically.
@@ -98,6 +141,20 @@ class ContrastiveConfig(BaseModel):
     # Seed for the dataset RNG.
     dataset_seed: int = 42
 
+    # Seed for global RNG (torch / numpy / random / CUDA) applied once at the
+    # start of main() via ``accelerate.utils.set_seed``.  Controls model
+    # parameter initialisation, dropout masks, and any other draw from the
+    # default RNG.  Held independent from ``dataset_seed`` so data ordering
+    # and model init can be varied separately (e.g. to check reproducibility
+    # vs. run-to-run variance from weight init).
+    seed: int = 0
+
+    # Parent directory under which the per-run directory is created:
+    #   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+    # Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs
+    # so they don't pollute the canonical runs/ tree.
+    run_dir_root: str = "runs/example_contrastive"
+
     # Contrastive loss variant.
     # "supcon"  — Supervised Contrastive Loss (Khosla et al., 2020). Uses
     #             stroke_idx labels so all same-type items in a batch are
@@ -110,30 +167,107 @@ class ContrastiveConfig(BaseModel):
     # Temperature for the contrastive loss (both supcon and nt_xent).
     temperature: float = 0.07
 
-    # Stroke embedder and image embedder + example learner configs.
-    # All three are required — there is no pretrained path for this task.
+    # Weights of the two loss terms:
+    #   total = lambda_contrastive * contrastive + lambda_recon * recon
+    # Set either to 0 to ablate that term.  Note that with lambda_contrastive=0
+    # the encoder stack still receives gradient through the reconstruction
+    # term (z_a conditions the renderer); with lambda_recon=0 the renderer is
+    # still built and evaluated but receives no gradient, so its saved weights
+    # will be random.
+    lambda_contrastive: float = 1.0
+    lambda_recon: float = 1.0
+
+    # HuggingFace VAE model ID used to decode latent tensors for visualisation.
+    vae_model_id: str = "stabilityai/sd-vae-ft-mse"
+
+    # Sub-configs. All four are required — there is no pretrained path here.
     # Fields propagated from the global config (num_examples, max_num_params,
     # embedding_dim) do not need to be repeated in these dicts.
     stroke_embedder: dict
     image_embedder: dict
     example_learner: dict
+    stroke_renderer: dict
 
     training: ContrastiveTrainingConfig
     wandb: ContrastiveWandbConfig
+
+    # ------------------------------------------------------------------
+    # Derived read-only properties.  ``strokes`` / ``unseen_strokes`` are
+    # the single source of truth; these are intentionally not fields so
+    # they do not round-trip through YAML.
+    # ------------------------------------------------------------------
+
+    @property
+    def stroke_dataset_dirs(self) -> list[str]:
+        return [f"strokes/{s.name}" for s in self.strokes]
+
+    @property
+    def unseen_stroke_dataset_dirs(self) -> list[str]:
+        return [f"strokes/{s.name}" for s in self.unseen_strokes]
+
+    @property
+    def stroke_weights(self) -> list[float]:
+        return _derive_weights([s.weight for s in self.strokes], "strokes")
+
+    @property
+    def unseen_stroke_weights(self) -> list[float]:
+        return _derive_weights(
+            [s.weight for s in self.unseen_strokes], "unseen_strokes"
+        )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_legacy_ratios(cls, data):
+        """Accept shorthand string entries and fold legacy ``*_ratio`` lists.
+
+        Runs before per-field validation so ``strokes`` can be a mixed list
+        of strings / dicts coming from YAML, and so conflicts between an
+        inline ``weight:`` and a parallel ratio are caught before the
+        entries are coerced into ``StrokeEntry``.
+        """
+        if not isinstance(data, dict):
+            return data
+        for strokes_key, ratio_key in (
+            ("strokes", "strokes_ratio"),
+            ("unseen_strokes", "unseen_strokes_ratio"),
+        ):
+            raw = data.get(strokes_key) or []
+            entries: list[dict] = []
+            for item in raw:
+                if isinstance(item, str):
+                    entries.append({"name": item})
+                elif isinstance(item, dict):
+                    entries.append(dict(item))
+                else:
+                    # Already a StrokeEntry (e.g. programmatic construction).
+                    entries.append(item)
+            ratio = data.get(ratio_key) or []
+            if ratio:
+                if len(ratio) != len(entries):
+                    raise ValueError(
+                        f"{ratio_key} has {len(ratio)} entries but "
+                        f"{strokes_key} has {len(entries)}."
+                    )
+                for entry, w in zip(entries, ratio):
+                    if not isinstance(entry, dict):
+                        continue
+                    if "weight" in entry:
+                        raise ValueError(
+                            f"Stroke {entry.get('name')!r} has both an inline "
+                            f"weight={entry['weight']} and a {ratio_key} "
+                            f"entry of {w}; remove one."
+                        )
+                    entry["weight"] = w
+            data[strokes_key] = entries
+        return data
 
     @model_validator(mode="after")
     def _validate(self):
         if not self.strokes:
             raise ValueError("At least one stroke must be specified via 'strokes'.")
-        self.stroke_dataset_dirs = [f"strokes/{s}" for s in self.strokes]
-        self.stroke_weights = _normalise_ratio(self.strokes_ratio, len(self.strokes), "strokes_ratio")
-        self.strokes = []        # consumed — prevent double-resolution on reload
-        self.strokes_ratio = []  # consumed
-
-        self.unseen_stroke_dataset_dirs = [f"strokes/{s}" for s in self.unseen_strokes]
-        self.unseen_stroke_weights = _normalise_ratio(self.unseen_strokes_ratio, len(self.unseen_strokes), "unseen_strokes_ratio")
-        self.unseen_strokes = []        # consumed
-        self.unseen_strokes_ratio = []  # consumed
+        # Eagerly trip the zero-sum / all-zero-weight checks at load time.
+        _ = self.stroke_weights
+        _ = self.unseen_stroke_weights
 
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
@@ -161,5 +295,20 @@ class ContrastiveConfig(BaseModel):
             "max_tokens": self.max_num_params,
             "proj_dim":   self.embedding_dim,
         }
+        # Renderer hidden_size must equal embedding_dim (transformer width).
+        # Other renderer fields (embedding_dim, image_size, image_channels,
+        # num_stroke_tokens, cond_dim) are injected at model-build time since
+        # they depend on the stroke dataset and the stroke embedder.
+        self.stroke_renderer = {
+            **self.stroke_renderer,
+            "hidden_size": self.embedding_dim,
+        }
+
+        if self.lambda_contrastive < 0:
+            raise ValueError(
+                f"lambda_contrastive must be >= 0, got {self.lambda_contrastive}"
+            )
+        if self.lambda_recon < 0:
+            raise ValueError(f"lambda_recon must be >= 0, got {self.lambda_recon}")
 
         return self

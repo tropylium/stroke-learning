@@ -2,16 +2,15 @@
 
 Construction:
     ExampleLearningV2Run.new(cfg, device, run_dir, logger=None)
-        Start a fresh run: load datasets, load pretrained stroke models, build
-        fresh image embedder + example learner + conditioned renderer, set up
-        optimizer, scheduler, and persist config.
+        Start a fresh run.  Each model is either loaded from its
+        ``*_checkpoint`` config field or built from its config dict.
 
     ExampleLearningV2Run.from_checkpoint(run_dir, checkpoint_name="final",
                                          device=None, logger=None)
         Reload a saved run in full: datasets, all four models, optimizer and
         scheduler recreated from the saved config.
 
-    ExampleLearningV2Run.load_models(run_dir, checkpoint_name="final", device=None)
+    ExampleLearningV2Run.load_checkpoint(run_dir, checkpoint_name="final", device=None)
         Load the four trained models only (no dataset, optimizer, logging).
         Returns (stroke_embedder, image_embedder, example_learner, renderer).
 """
@@ -33,13 +32,9 @@ from .config import ExampleLearningV2Config
 from .dataset import ExampleLearningV2Dataset
 from .model import ExampleLearner
 from .setup import (
-    load_checkpoint,
-    load_pretrained_stroke_models,
     make_optimizer_scheduler,
-    save_checkpoint,
     setup_datasets,
-    setup_new_models,
-    setup_stroke_models_from_scratch,
+    setup_models,
     setup_unseen_loader,
 )
 from src.stroke_rendering_v2.model import StrokeRenderer
@@ -104,10 +99,18 @@ class ExampleLearningV2Run:
         return logger
 
     @classmethod
-    def setup_run_dir(cls, name: str = "") -> Path:
-        """Create and return a timestamped run directory under runs/example_learning_v2/."""
+    def setup_run_dir(
+        cls,
+        name: str = "",
+        root: str | Path = "runs/example_learning_v2",
+    ) -> Path:
+        """Create and return a timestamped run directory under ``root``.
+
+        ``root`` may be overridden to a scratch location (e.g. preflight
+        tempdir) so that smoke runs don't pollute the canonical runs/ tree.
+        """
         now = datetime.now()
-        date_dir = Path("runs") / "example_learning_v2" / now.strftime("%Y-%m-%d")
+        date_dir = Path(root) / now.strftime("%Y-%m-%d")
         date_dir.mkdir(parents=True, exist_ok=True)
         label = name if name else "untitled"
         run_dir = date_dir / f"{now.strftime('%H-%M-%S')}_{label}"
@@ -121,15 +124,20 @@ class ExampleLearningV2Run:
         device: torch.device,
         run_dir: Path,
         logger: logging.Logger | None = None,
+        batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ExampleLearningV2Run":
         """Start a fresh run from a config.
 
         run_dir must already exist — create it with setup_run_dir() and
         call setup_logging(run_dir) before constructing the run.
+
+        batch_size / seed_hash should be set to the per-process batch size
+        and accelerator.process_index when launched under Accelerate.
         """
         log = logger or _NULL_LOGGER
         log.info(f"Run directory: {run_dir}")
-        return cls._init(cfg, device, run_dir, log)
+        return cls._init(cfg, device, run_dir, log, batch_size=batch_size, seed_hash=seed_hash)
 
     @classmethod
     def from_checkpoint(
@@ -153,7 +161,7 @@ class ExampleLearningV2Run:
             raw = yaml.safe_load(f)
         cfg = ExampleLearningV2Config(**raw)
 
-        stroke_embedder, image_embedder, example_learner, renderer = load_checkpoint(
+        stroke_embedder, image_embedder, example_learner, renderer = cls.load_checkpoint(
             run_dir, checkpoint_name, device
         )
         dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
@@ -198,7 +206,59 @@ class ExampleLearningV2Run:
             — all in eval mode on the requested device.
         """
         device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        return load_checkpoint(Path(run_dir), checkpoint_name, device)
+        return cls.load_checkpoint(Path(run_dir), checkpoint_name, device)
+
+    # ------------------------------------------------------------------
+    # Checkpointing
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def load_checkpoint(
+        cls,
+        run_dir: Path,
+        checkpoint_name: str = "final",
+        device: torch.device | None = None,
+    ) -> tuple[StrokeEmbedder, ImageEmbedder, "ExampleLearner", "StrokeRenderer"]:
+        """Load all four models from a checkpoint directory.
+
+        Returns:
+            (stroke_embedder, image_embedder, example_learner, renderer)
+            — all in eval mode on the requested device.
+        """
+        device = device or torch.device("cpu")
+        ckpt_dir = Path(run_dir) / checkpoint_name
+        stroke_embedder = StrokeEmbedder.load(ckpt_dir / "stroke_embedder", device=device)
+        image_embedder  = ImageEmbedder.load(ckpt_dir / "image_embedder",  device=device)
+        example_learner = ExampleLearner.load(ckpt_dir / "example_learner", device=device)
+        renderer        = StrokeRenderer.load(ckpt_dir / "stroke_renderer", device=device)
+        return stroke_embedder, image_embedder, example_learner, renderer
+
+    def save_checkpoint(
+        self,
+        epoch: int,
+        test_loss: float,
+        name: str = "final",
+    ) -> None:
+        """Save a checkpoint under self.run_dir/{name}/.
+
+        Layout:
+            run_dir/
+              {name}/
+                checkpoint.yaml
+                stroke_embedder/
+                image_embedder/
+                example_learner/
+                stroke_renderer/
+        """
+        ckpt_dir = self.run_dir / name
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        with open(ckpt_dir / "checkpoint.yaml", "w") as f:
+            yaml.dump({"epoch": epoch, "test_loss": test_loss}, f)
+        self.stroke_embedder.save(ckpt_dir / "stroke_embedder")
+        self.image_embedder.save(ckpt_dir / "image_embedder")
+        self.example_learner.save(ckpt_dir / "example_learner")
+        self.renderer.save(ckpt_dir / "stroke_renderer")
+        self.logger.info(f"Checkpoint saved to {ckpt_dir}")
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -211,40 +271,26 @@ class ExampleLearningV2Run:
         device: torch.device,
         run_dir: Path,
         log: logging.Logger,
+        batch_size: int | None = None,
+        seed_hash: int | None = None,
     ) -> "ExampleLearningV2Run":
         """Shared construction body used by new()."""
-        dataset, train_loader, test_loader = setup_datasets(cfg, log, device)
-        unseen_loader = setup_unseen_loader(cfg, log, device)
+        dataset, train_loader, test_loader = setup_datasets(
+            cfg, log, device, batch_size=batch_size, seed_hash=seed_hash,
+        )
+        unseen_loader = setup_unseen_loader(cfg, log, device, batch_size=batch_size)
 
-        if cfg.from_scratch:
-            log.info("Training from scratch — building all stroke models from config.")
-            # Pass the stroke datasets so the builder can infer num_stroke_params /
-            # image_size without requiring them in the user-facing config dicts.
-            stroke_embedder, image_embedder, example_learner, renderer = (
-                setup_stroke_models_from_scratch(
-                    cfg, dataset.config.stroke_datasets, log, device
-                )
-            )
-        else:
-            log.info(
-                f"Loading pretrained stroke models from "
-                f"'{cfg.pretrained_stroke_rendering_run_dir}'."
-            )
-            stroke_embedder, pretrained_renderer = load_pretrained_stroke_models(cfg, device, log)
-            stroke_embedder = stroke_embedder.to(device)
-
-            image_embedder, example_learner, renderer = setup_new_models(
-                cfg, pretrained_renderer, log, device, stroke_embedder
-            )
+        stroke_embedder, image_embedder, example_learner, renderer = setup_models(
+            cfg, dataset.config.stroke_datasets, log, device
+        )
 
         vae = _load_vae(cfg, device, log)
         optimizer, scheduler = make_optimizer_scheduler(
             cfg, stroke_embedder, image_embedder, example_learner, renderer
         )
 
-        with open(run_dir / "config.yaml", "w") as f:
-            yaml.dump(cfg.model_dump(), f)
-        log.info(f"Config saved to {run_dir / 'config.yaml'}")
+        # Note: config.yaml persistence is the caller's responsibility so that
+        # multi-process launches can write it only on the main process.
 
         return cls(
             cfg=cfg,

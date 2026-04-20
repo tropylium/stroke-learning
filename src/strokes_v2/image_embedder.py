@@ -1,8 +1,10 @@
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Generic, TypeVar, get_args
 
 import torch
 import torch.nn as nn
+import yaml
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
@@ -32,6 +34,35 @@ class ImageEmbedder(nn.Module, ABC, Generic[CFG]):
             (B, num_tokens, embedding_dim)
         """
         raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Checkpoint I/O
+    # ------------------------------------------------------------------
+
+    def save(self, directory: Path) -> None:
+        """Save this model to a directory as config.yaml + weights.pt."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / "config.yaml", "w") as f:
+            yaml.dump(self.config.model_dump(), f)
+        torch.save(self.state_dict(), directory / "weights.pt")
+
+    @classmethod
+    def load(
+        cls,
+        directory: Path,
+        device: torch.device | None = None,
+    ) -> "ImageEmbedder":
+        """Load an ImageEmbedder from a directory written by save()."""
+        directory = Path(directory)
+        device = device or torch.device("cpu")
+        with open(directory / "config.yaml") as f:
+            config_dict = yaml.safe_load(f)
+        model = build_image_embedder(config_dict)
+        model.load_state_dict(
+            torch.load(directory / "weights.pt", map_location=device, weights_only=True)
+        )
+        return model.to(device).eval()
 
 
 # ---------------------------------------------------------------------------
@@ -84,8 +115,11 @@ def get_image_embedder_class(
     return _IMAGE_EMBEDDER_REGISTRY[name]
 
 
-def build_image_embedder(config: DictConfig) -> ImageEmbedder:
-    """Instantiate an ImageEmbedder from a Hydra DictConfig."""
-    embedder_cls, config_cls = get_image_embedder_class(config.type)
-    validated_config = config_cls(**OmegaConf.to_container(config, resolve=True))
-    return embedder_cls(validated_config)
+def build_image_embedder(config: DictConfig | dict) -> ImageEmbedder:
+    """Instantiate an ImageEmbedder from a Hydra DictConfig or a plain dict."""
+    if isinstance(config, DictConfig):
+        config_dict = OmegaConf.to_container(config, resolve=True)
+    else:
+        config_dict = config
+    embedder_cls, config_cls = get_image_embedder_class(config_dict["type"])
+    return embedder_cls(config_cls(**config_dict))

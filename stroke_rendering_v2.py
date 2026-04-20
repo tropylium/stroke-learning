@@ -8,7 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 import wandb
 from src.stroke_rendering_v2.config import StrokeRenderingV2Config
 from src.stroke_rendering_v2.run import StrokeRenderingV2Run
-from src.stroke_rendering_v2.setup import evaluate, get_loss_fn, save_checkpoint, train_epoch
+from src.stroke_rendering_v2.setup import evaluate, get_loss_fn, train_epoch
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 
 
@@ -105,13 +105,11 @@ def main(hydra_cfg: DictConfig) -> None:
     wandb.log({"final_test_loss": final_test_loss}, step=run.cfg.training.epochs)
     logger.info(f"Final test loss: {final_test_loss:.6f}")
 
-    save_checkpoint(
-        run.run_dir, run.embedder, run.renderer, run.cfg.model_dump(),
+    run.save_checkpoint(
         epoch=run.cfg.training.epochs,
         test_loss=final_test_loss,
         name="final",
     )
-    logger.info(f"Models saved to {run.run_dir}/final_{{embedder,renderer}}.pt")
 
     wandb.finish()
     logger.info(f"Done. All outputs at: {run.run_dir}")

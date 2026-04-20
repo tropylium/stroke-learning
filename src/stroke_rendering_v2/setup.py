@@ -18,8 +18,7 @@ from src.strokes_v2.augments import (  # noqa: F401 — ensure Pad is registered
 )
 from src.strokes_v2.stroke_dataset import (IMAGE_CHANNELS, StrokeDataset,
                                            StrokeDatasetConfig)
-from src.strokes_v2.stroke_embedder import (StrokeEmbedder,
-                                            build_stroke_embedder)
+from src.strokes_v2.stroke_embedder import StrokeEmbedder, build_stroke_embedder
 from src.strokes_v2.utils import vae_decode
 
 LATENT_CHANNELS = 4  # VAE latent always has 4 channels
@@ -351,63 +350,3 @@ def evaluate(
     return avg_loss, wandb.Image(grid_np, caption="left=target  right=pred")
 
 
-def save_checkpoint(
-    run_dir: Path,
-    embedder: StrokeEmbedder,
-    renderer: StrokeRenderer,
-    config: dict,
-    epoch: int,
-    test_loss: float,
-    name: str = "final",
-) -> None:
-    """Save embedder and renderer as separate checkpoint files.
-
-    Each file contains the model state_dict and its full Pydantic config (with
-    all injected fields), so load_checkpoint can reconstruct models without
-    consulting any external config.
-    """
-    run_meta = {"config": config, "epoch": epoch, "test_loss": test_loss}
-    torch.save(
-        {"state_dict": embedder.state_dict(), "model_config": embedder.config.model_dump(), **run_meta},
-        run_dir / f"{name}_embedder.pt",
-    )
-    torch.save(
-        {"state_dict": renderer.state_dict(), "model_config": renderer.config.model_dump(), **run_meta},
-        run_dir / f"{name}_renderer.pt",
-    )
-
-
-def load_checkpoint(
-    run_dir: Path,
-    checkpoint_name: str = "final",
-    device: torch.device = torch.device("cpu"),
-) -> tuple[dict, StrokeEmbedder, StrokeRenderer, dict]:
-    """Load config, embedder, and renderer from a saved checkpoint.
-
-    Args:
-        run_dir: Path to training run directory.
-        checkpoint_name: Checkpoint prefix (default: "final").
-        device: Device to load models onto.
-
-    Returns:
-        (config_dict, embedder, renderer, embedder_metadata_dict)
-    """
-    with open(run_dir / "config.yaml") as f:
-        config = yaml.safe_load(f)
-
-    embedder_ckpt = torch.load(
-        run_dir / f"{checkpoint_name}_embedder.pt", map_location=device, weights_only=False
-    )
-    renderer_ckpt = torch.load(
-        run_dir / f"{checkpoint_name}_renderer.pt", map_location=device, weights_only=False
-    )
-
-    embedder = build_stroke_embedder(embedder_ckpt["model_config"])
-    renderer = build_stroke_renderer(renderer_ckpt["model_config"])
-
-    embedder.load_state_dict(embedder_ckpt["state_dict"])
-    renderer.load_state_dict(renderer_ckpt["state_dict"])
-    embedder = embedder.to(device).eval()
-    renderer = renderer.to(device).eval()
-
-    return config, embedder, renderer, embedder_ckpt

@@ -1,7 +1,6 @@
 type: pooling_transformer
 
-# Token/hidden dimension. Must equal both image_embedder.embedding_dim
-# and stroke_embedder.embedding_dim.
+# Token/hidden dimension (propagated from embedding_dim — shown here as default).
 hidden_size: 384
 
 # Number of Transformer blocks.
@@ -11,11 +10,11 @@ num_layers: 6
 # Default: 384 / 6 = 64 per head (matches DiT-S).
 num_heads: 6
 
-# Number of support examples per data point. Must match the dataset's num_examples.
+# Number of support examples per data point (propagated from num_examples).
 num_examples: 5
 
-# Dimension of the output stroke program embedding passed to the StrokeRenderer as cond.
-# Must match stroke_renderer.cond_dim.
+# Dimension of the output stroke program embedding passed to the StrokeRenderer as cond
+# (propagated from embedding_dim).
 cond_dim: 384
 
 # Dropout rate applied in attention and MLP layers (0.0 = disabled).

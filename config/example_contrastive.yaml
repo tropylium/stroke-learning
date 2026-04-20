@@ -1,4 +1,8 @@
 defaults:
+  - stroke_embedder: param_token
+  - image_embedder: conv_stem
+  - example_learner: pooling_transformer
+  - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -38,30 +42,37 @@ augments:
 # Seed for the dataset RNG.
 dataset_seed: 42
 
+# Seed for global RNG (torch / numpy / random / CUDA), applied once at the
+# start of main() via accelerate.utils.set_seed.  Controls model parameter
+# initialisation, dropout masks, and any draw from the default RNG.  Keep
+# distinct from dataset_seed so data ordering and model init can be varied
+# independently.
+seed: 0
+
+# Parent directory under which the per-run directory is created:
+#   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+# Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs so
+# they don't pollute the canonical runs/ tree.
+run_dir_root: runs/example_contrastive
+
 # Contrastive loss variant: "supcon" (Supervised Contrastive, default) or "nt_xent".
 loss_type: supcon
 
 # Contrastive loss temperature.
 temperature: 0.07
 
-# Stroke embedder config. Only type and model-specific hyperparameters are
-# needed here — max_tokens, proj_dim, and num_stroke_params are injected
-# automatically from max_num_params, embedding_dim, and the stroke dataset.
-stroke_embedder:
-  type: param_token
-  num_freqs: 4
+# Weights of the two loss terms:
+#   total = lambda_contrastive * contrastive
+#         + lambda_recon       * MSE(renderer(params_b, z_a), latents_b)
+# Set either to 0 to ablate that term.
+lambda_contrastive: 1.0
+lambda_recon: 1.0
 
-# Image embedder config. embedding_dim is injected from the global embedding_dim.
-image_embedder:
-  type: latent_patch
-  patch_size: 4
+# HuggingFace VAE model ID used to decode latent tensors for visualisation.
+vae_model_id: "stabilityai/sd-vae-ft-mse"
 
-# Example learner config. hidden_size, cond_dim, and num_examples are injected
-# from embedding_dim and num_examples automatically.
 example_learner:
-  type: pooling_transformer
   num_layers: 4
-  num_heads: 6
   dropout: 0.1
 
 training:
@@ -81,7 +92,24 @@ training:
 
   # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
   # Speeds up training significantly after a one-time warm-up compilation.
-  compile: false
+  compile: true
+
+  # Wrap one training epoch in torch.profiler and exit.  Trace is written to
+  # <run_dir>/profile/.  Pair with small train_size (~1500) so the profiler's
+  # wait(5)+warmup(5)+active(10) window doesn't run for the whole epoch.
+  profile: false
+
+  # DataLoader worker count.  Stroke datasets are CPU-resident and
+  # __getitem__ does pure-CPU sampling + augment work, so parallel workers
+  # give a direct speedup.  Workers are re-forked each epoch so the main
+  # process's update_epoch propagates via copy-on-write.
+  num_workers: 2
+
+  # Randomly subsample (B * num_examples) rendering tasks per training step.
+  # Reduces renderer compute at the cost of higher variance on the renderer's
+  # gradient.  1.0 = disabled (render every item).  Only applies in
+  # train_epoch; evaluate always renders the full set.
+  renderer_subsample: 1.0
 
   train_size: 9000
   test_size: 1000
@@ -94,6 +122,7 @@ training:
   lr_stroke_embedder: 1.0e-3
   lr_image_embedder:  1.0e-3
   lr_example_learner: 1.0e-3
+  lr_renderer:        1.0e-3
 
 wandb:
   disabled: false
@@ -104,6 +133,9 @@ wandb:
   notes: null
   log_interval: 1
   test_interval: 20
+  # Number of (original, reconstruction) example pairs per stroke type in the
+  # reconstruction grid. 
+  vis_batch_size: 3
 
 hydra:
   output_subdir: null

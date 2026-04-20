@@ -1,6 +1,7 @@
 defaults:
   - image_embedder: latent_patch
   - example_learner: pooling_transformer
+  - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
@@ -12,6 +13,11 @@ name: ""
 # Equivalent to listing the full path in stroke_dataset_dirs.
 strokes: []
 
+# Optional sampling weights, one per entry in the final combined stroke list
+# (shorthand strokes first, then stroke_dataset_dirs entries).  Any positive
+# values; automatically normalised to sum to 1.  Omit for uniform sampling.
+strokes_ratio: []
+
 # Full dataset directory paths — use when the dataset lives outside strokes/.
 # At least one of strokes / stroke_dataset_dirs must be non-empty.
 stroke_dataset_dirs: []
@@ -20,9 +26,11 @@ stroke_dataset_dirs: []
 # When non-empty, a separate evaluation is run during training to measure
 # out-of-distribution generalisation.  Uses test_size samples.
 unseen_strokes: []
+unseen_strokes_ratio: []
 unseen_stroke_dataset_dirs: []
 
-# Must match example_learner.num_examples.
+# Number of support examples shown to the ExampleLearner per data point.
+# Propagated automatically to example_learner.num_examples.
 num_examples: 5
 
 # Number of query strokes predicted per data point. Higher values force
@@ -30,41 +38,56 @@ num_examples: 5
 num_query: 1
 
 # Maximum stroke parameter count across all loaded stroke types (padding target).
-# Must equal the pretrained stroke embedder's num_stroke_params.
+# Propagated automatically to: pad augment max_length, permute augment length,
+# and (from-scratch only) stroke_embedder.max_tokens.
 max_num_params: 4
+
+# Global embedding dimension shared by all models.
+# Propagated automatically to: image_embedder.embedding_dim,
+# example_learner.hidden_size, example_learner.cond_dim, and (from-scratch only)
+# stroke_embedder.proj_dim and stroke_renderer.hidden_size.
+embedding_dim: 384
 
 # Augmentation pipeline applied to stroke param tensors.  Augments are applied
 # in the listed order.  Pad must come before Permute (Permute requires fixed
-# length).  Permute with 'length' generates a random permutation fixed per item.
+# length).  max_length / length are set automatically from max_num_params.
 augments:
   - type: pad
-    max_length: 4   # keep in sync with max_num_params
   - type: permute
-    length: 4
 
 # Seed for the dataset RNG.
 dataset_seed: 42
 
+# Temperature for the single-view SupCon auxiliary loss on the learner's cond
+# vector.  Matches example_contrastive's default.
+temperature: 0.07
+
+# Parent directory under which the per-run directory is created:
+#   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
+# Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs so
+# they don't pollute the canonical runs/ tree.
+run_dir_root: runs/example_learning_v2
+
 # HuggingFace VAE model ID — used to decode latent outputs for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
-# ── Stroke model source (choose one) ──────────────────────────────────────
-#
-# Option A (default): load from a pretrained stroke_rendering_v2 run.
-#   Set pretrained_stroke_rendering_run_dir to the run directory path.
-#   Leave stroke_embedder / stroke_renderer as null.
-#
-# Option B: train from scratch — no pretraining needed.
-#   Leave pretrained_stroke_rendering_run_dir empty and set stroke_embedder
-#   and stroke_renderer configs explicitly (see config/stroke_embedder/ and
-#   config/stroke_renderer/ for available options and hyperparameters).
-#
-pretrained_stroke_rendering_run_dir: ""
-pretrained_checkpoint: "final"
+# ── Model configs (from-scratch defaults) ──────────────────────────────────
+# These dicts are used when the corresponding *_checkpoint field is null.
+# image_embedder and example_learner are set via the Hydra defaults list above.
+stroke_embedder:
+  type: param_token
+  num_freqs: 4
 
-# From-scratch stroke model configs (null = use pretrained path above).
-stroke_embedder: null
-stroke_renderer: null
+# ── Pretrained checkpoints (optional) ──────────────────────────────────────
+# Set any of these to a model directory path to load pretrained weights
+# instead of building from scratch.  All four are independent.
+# stroke_renderer_checkpoint supports both conditioned (example_learning_v2)
+# and unconditioned (stroke_rendering_v2) checkpoints — weight surgery is
+# applied automatically when needed.
+stroke_embedder_checkpoint: null
+stroke_renderer_checkpoint: null
+image_embedder_checkpoint: null
+example_learner_checkpoint: null
 
 training:
   epochs: 200
@@ -81,6 +104,10 @@ training:
   # Gradient clipping (0 = disabled).
   grad_clip: 1.0
 
+  # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
+  # Speeds up training significantly after a one-time warm-up compilation.
+  compile: true
+
   train_size: 9000
   test_size: 1000
 
@@ -93,6 +120,17 @@ training:
   lr_image_embedder:  1.0e-3
   lr_example_learner: 1.0e-3
   lr_renderer:        1.0e-3
+
+  # Number of epochs to keep the example learner frozen when loading from a
+  # pretrained checkpoint.  Ignored (and must be 0) when training from scratch.
+  example_learner_freeze_epochs: 0
+
+  # Weight on the single-view SupCon auxiliary loss applied to the learner's
+  # cond vector.  Default 1.0 matches example_contrastive's auxiliary-term
+  # scaling and empirically avoids the posterior-collapse attractor where the
+  # renderer ignores the cond signal.  Set to 0.0 to recover the pure-recon
+  # v2 baseline (scientific control / ablation).
+  lambda_contrastive: 1.0
 
 wandb:
   disabled: false

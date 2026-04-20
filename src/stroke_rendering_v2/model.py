@@ -1,8 +1,10 @@
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Generic, TypeVar, get_args
 
 import torch
 import torch.nn as nn
+import yaml
 from pydantic import BaseModel
 
 
@@ -89,6 +91,35 @@ class StrokeRenderer(nn.Module, ABC, Generic[CFG]):
             f"{type(self).__name__} does not implement _adapt_unconditioned_state_dict. "
             "Override this method to support from_unconditioned()."
         )
+
+    # ------------------------------------------------------------------
+    # Checkpoint I/O
+    # ------------------------------------------------------------------
+
+    def save(self, directory: Path) -> None:
+        """Save this model to a directory as config.yaml + weights.pt."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / "config.yaml", "w") as f:
+            yaml.dump(self.config.model_dump(), f)
+        torch.save(self.state_dict(), directory / "weights.pt")
+
+    @classmethod
+    def load(
+        cls,
+        directory: Path,
+        device: torch.device | None = None,
+    ) -> "StrokeRenderer":
+        """Load a StrokeRenderer from a directory written by save()."""
+        directory = Path(directory)
+        device = device or torch.device("cpu")
+        with open(directory / "config.yaml") as f:
+            config_dict = yaml.safe_load(f)
+        model = build_stroke_renderer(config_dict)
+        model.load_state_dict(
+            torch.load(directory / "weights.pt", map_location=device, weights_only=True)
+        )
+        return model.to(device).eval()
 
 
 # ---------------------------------------------------------------------------

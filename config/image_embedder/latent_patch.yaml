@@ -1,7 +1,7 @@
 type: latent_patch
 
-# Spatial size of the VAE latent (= pixel image_size / 8 for SD VAE).
-# e.g. a 256px image → 32×32 latent.
+# Spatial size of the VAE latent — shown here as default for 256px images.
+# Overridden at setup time from the loaded stroke dataset.
 image_size: 32
 
 # VAE latent channels (fixed at 4 for Stable Diffusion VAE).
@@ -14,6 +14,5 @@ patch_size: 8
 
 # num_tokens is auto-computed as (image_size // patch_size)² — do not set manually.
 
-# Output embedding dimension. Must match the ExampleLearner hidden_size
-# and the StrokeEmbedder embedding_dim.
+# Output embedding dimension (propagated from embedding_dim — shown here as default).
 embedding_dim: 384
