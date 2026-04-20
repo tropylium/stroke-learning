@@ -42,9 +42,17 @@ def setup_datasets(
 
     seed_hash should be set to accelerator.process_index in multi-GPU runs so
     that each process generates distinct data for the same item indices.
+
+    Stroke datasets are kept on CPU so that DataLoader workers can sample in
+    parallel without touching CUDA (forked workers can't easily share a CUDA
+    context), and so that the per-step H→D transfer is a single pinned async
+    copy rather than many tiny implicit index-tensor transfers.  The
+    ``device`` argument is still used downstream for eval views and model
+    setup.
     """
+    cpu = torch.device("cpu")
     stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
+        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.stroke_dataset_dirs
     ]
 
@@ -91,10 +99,22 @@ def setup_datasets(
     )
 
     bs = batch_size if batch_size is not None else cfg.training.batch_size
+    nw = cfg.training.num_workers
     train_loader = DataLoader(
-        train_dataset, batch_size=bs, shuffle=True, drop_last=True
+        train_dataset,
+        batch_size=bs,
+        shuffle=True,
+        drop_last=True,
+        num_workers=nw,
+        pin_memory=(nw > 0),
     )
-    test_loader = DataLoader(test_dataset, batch_size=bs, drop_last=True)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=bs,
+        drop_last=True,
+        num_workers=nw,
+        pin_memory=(nw > 0),
+    )
     return train_dataset, train_loader, test_loader
 
 
@@ -116,8 +136,9 @@ def setup_unseen_loader(
     if not cfg.unseen_stroke_dataset_dirs:
         return None, None
 
+    cpu = torch.device("cpu")
     unseen_stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
+        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.unseen_stroke_dataset_dirs
     ]
     if len(unseen_stroke_datasets) < 2:
@@ -141,7 +162,15 @@ def setup_unseen_loader(
     )
     unseen_dataset = ContrastiveDataset(dataset_cfg, logger=logger)
     bs = batch_size if batch_size is not None else cfg.training.batch_size
-    return unseen_dataset, DataLoader(unseen_dataset, batch_size=bs, drop_last=True)
+    nw = cfg.training.num_workers
+    unseen_loader = DataLoader(
+        unseen_dataset,
+        batch_size=bs,
+        drop_last=True,
+        num_workers=nw,
+        pin_memory=(nw > 0),
+    )
+    return unseen_dataset, unseen_loader
 
 
 # ---------------------------------------------------------------------------
@@ -297,8 +326,8 @@ def _embed_view(
 def _reconstruct_cross_view(
     stroke_embedder: nn.Module,
     renderer: nn.Module,
-    cond: torch.Tensor,       # (B, cond_dim) — from the OTHER view
-    target_params: torch.Tensor,   # (B, E, P, 4) — params of the view being reconstructed
+    cond: torch.Tensor,  # (B, cond_dim) — from the OTHER view
+    target_params: torch.Tensor,  # (B, E, P, 4) — params of the view being reconstructed
     target_latents: torch.Tensor,  # (B, E, C, H, W) — ground-truth latents to match
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Render latents for every example in ``target_params`` using ``cond``.
@@ -309,11 +338,13 @@ def _reconstruct_cross_view(
     caller can pass them straight to F.mse_loss.
     """
     B, E = target_latents.shape[:2]
-    stroke_tokens = stroke_embedder(target_params.flatten(0, 1))   # (B*E, T, D)
-    cond_expanded = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
-    pred = renderer(stroke_tokens, cond=cond_expanded)             # (B*E, C, H, W)
-    gt   = target_latents.flatten(0, 1)                            # (B*E, C, H, W)
-    return pred, gt
+    params_flat = target_params.flatten(0, 1)  # (B*E, P, 4)
+    latents_flat = target_latents.flatten(0, 1)  # (B*E, C, H, W)
+    cond_flat = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
+
+    stroke_tokens = stroke_embedder(params_flat)  # (B*E, T, D)
+    pred = renderer(stroke_tokens, cond=cond_flat)  # (B*E, C, H, W)
+    return pred, latents_flat
 
 
 def supcon_loss(
@@ -513,12 +544,15 @@ def train_epoch(
 
     The objective per step is
         loss = contrastive(z_a, z_b, stroke_idx)
-             + lambda_recon * 0.5 * (MSE(renderer(p_b, z_a), l_b)
-                                   + MSE(renderer(p_a, z_b), l_a))
+             + 0.5 * lambda_recon * (MSE(renderer(p_a, z_b), l_a)
+                                   + MSE(renderer(p_b, z_a), l_b))
+
+    Reconstruction is bidirectional: each view's latents are reconstructed
+    from the OTHER view's conditioning vector, and the two MSEs are averaged.
 
     Contrastive is computed on the globally-gathered embedding set (to preserve
-    single-GPU equivalence of the negative pool), while reconstruction uses the
-    local z's only — each GPU reconstructs its own view-B / view-A targets.
+    single-GPU equivalence of the negative pool); reconstruction uses the
+    local z's only.
 
     If ``profiler`` is supplied, ``profiler.step()`` is called at the end of
     every iteration so the profiler's schedule can advance.  The caller is
@@ -536,11 +570,13 @@ def train_epoch(
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
-        stroke_idx = stroke_idx.to(device)
-        va_latents = va_latents.to(device)
-        va_params  = va_params.to(device)
-        vb_latents = vb_latents.to(device)
-        vb_params  = vb_params.to(device)
+        # Datasets are CPU-resident; DataLoader returns pinned CPU tensors
+        # (when num_workers > 0) so these are async H→D copies.
+        stroke_idx = stroke_idx.to(device, non_blocking=True)
+        va_latents = va_latents.to(device, non_blocking=True)
+        va_params = va_params.to(device, non_blocking=True)
+        vb_latents = vb_latents.to(device, non_blocking=True)
+        vb_params = vb_params.to(device, non_blocking=True)
 
         optimizer.zero_grad()
 
@@ -549,12 +585,14 @@ def train_epoch(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        # Cross-view reconstruction uses LOCAL z's only.
-        pred_b, gt_b = _reconstruct_cross_view(stroke_embedder, renderer,
-                                               z_a, vb_params, vb_latents)
-        pred_a, gt_a = _reconstruct_cross_view(stroke_embedder, renderer,
-                                               z_b, va_params, va_latents)
-        loss_recon = 0.5 * (F.mse_loss(pred_b, gt_b) + F.mse_loss(pred_a, gt_a))
+        # Bidirectional cross-view reconstruction.  Uses LOCAL z's only.
+        pred_a, gt_a = _reconstruct_cross_view(
+            stroke_embedder, renderer, z_b, va_params, va_latents,
+        )
+        pred_b, gt_b = _reconstruct_cross_view(
+            stroke_embedder, renderer, z_a, vb_params, vb_latents,
+        )
+        loss_recon = 0.5 * (F.mse_loss(pred_a, gt_a) + F.mse_loss(pred_b, gt_b))
 
         # Contrastive loss on globally-gathered embeddings.
         z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
@@ -614,22 +652,25 @@ def evaluate(
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
-        stroke_idx = stroke_idx.to(device)
-        va_latents = va_latents.to(device)
-        va_params  = va_params.to(device)
-        vb_latents = vb_latents.to(device)
-        vb_params  = vb_params.to(device)
+        stroke_idx = stroke_idx.to(device, non_blocking=True)
+        va_latents = va_latents.to(device, non_blocking=True)
+        va_params = va_params.to(device, non_blocking=True)
+        vb_latents = vb_latents.to(device, non_blocking=True)
+        vb_params = vb_params.to(device, non_blocking=True)
 
         z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
                           va_latents, va_params)
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        pred_b, gt_b = _reconstruct_cross_view(stroke_embedder, renderer,
-                                               z_a, vb_params, vb_latents)
-        pred_a, gt_a = _reconstruct_cross_view(stroke_embedder, renderer,
-                                               z_b, va_params, va_latents)
-        loss_recon = 0.5 * (F.mse_loss(pred_b, gt_b) + F.mse_loss(pred_a, gt_a))
+        # Bidirectional reconstruction, matching train_epoch.
+        pred_a, gt_a = _reconstruct_cross_view(
+            stroke_embedder, renderer, z_b, va_params, va_latents,
+        )
+        pred_b, gt_b = _reconstruct_cross_view(
+            stroke_embedder, renderer, z_a, vb_params, vb_latents,
+        )
+        loss_recon = 0.5 * (F.mse_loss(pred_a, gt_a) + F.mse_loss(pred_b, gt_b))
 
         z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
         loss_c, pos_sim, neg_sim = _contrastive_loss(

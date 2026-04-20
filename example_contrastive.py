@@ -314,19 +314,21 @@ def main(hydra_cfg: DictConfig) -> None:
             break
 
         run.dataset.update_epoch(epoch)
-        train = _reduce(train_epoch(
-            run.stroke_embedder,
-            run.image_embedder,
-            run.example_learner,
-            run.renderer,
-            run.train_loader,
-            run.optimizer,
-            device,
-            temperature=cfg.temperature,
-            lambda_recon=cfg.lambda_recon,
-            loss_type=cfg.loss_type,
-            grad_clip=cfg.training.grad_clip,
-        ))
+        train = _reduce(
+            train_epoch(
+                run.stroke_embedder,
+                run.image_embedder,
+                run.example_learner,
+                run.renderer,
+                run.train_loader,
+                run.optimizer,
+                device,
+                temperature=cfg.temperature,
+                lambda_recon=cfg.lambda_recon,
+                loss_type=cfg.loss_type,
+                grad_clip=cfg.training.grad_clip,
+            )
+        )
 
         if run.scheduler is not None:
             run.scheduler.step()

@@ -111,6 +111,12 @@ training:
   # wait(5)+warmup(5)+active(10) window doesn't run for the whole epoch.
   profile: false
 
+  # DataLoader worker count.  Stroke datasets are CPU-resident and
+  # __getitem__ does pure-CPU sampling + augment work, so parallel workers
+  # give a direct speedup.  Workers are re-forked each epoch so the main
+  # process's update_epoch propagates via copy-on-write.
+  num_workers: 2
+
   train_size: 9000
   test_size: 1000
 

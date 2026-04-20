@@ -32,6 +32,12 @@ class ContrastiveTrainingConfig(BaseModel):
     # torch.compile via Accelerate's TorchDynamoPlugin (inductor backend).
     compile: bool = False
 
+    # DataLoader worker count.  The stroke datasets live on CPU (see setup.py)
+    # so __getitem__ is pure-CPU work and benefits from parallel workers.
+    # Workers are re-forked each epoch (persistent_workers=False) so the
+    # main-process ``update_epoch`` call propagates via COW fork.
+    num_workers: int = 2
+
     # When true, run a single torch.profiler-wrapped training epoch (with a
     # wait/warmup/active schedule) and exit.  Writes the chrome trace to
     # <run_dir>/profile/.  Intended for diagnostic runs only — combine with
