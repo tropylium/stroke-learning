@@ -143,6 +143,18 @@ class Length(StrokeParameter):
     def scale(self, canvas_size: float) -> float:
         return self.value * canvas_size
 
+    def __add__(self, other: "Length") -> "Length":
+        return Length(value=(self.value + other.value))
+
+    def __sub__(self, other: "Length") -> "Length":
+        return Length(value=(self.value - other.value))
+
+    def __mul__(self, other: float) -> "Length":
+        return Length(value=(self.value * other))
+
+    def __truediv__(self, other: float) -> "Length":
+        return Length(value=(self.value / other))
+
     def __str__(self) -> str:
         return f"Length(value={self.value:.2f})"
 
@@ -181,10 +193,10 @@ class Angle(StrokeParameter):
     def degrees(self) -> float:
         return self.value * 360.0
 
-    def cartesian(self, center: Position, radius: Length) -> tuple[float, float]:
+    def cartesian(self, center: Position, radius: Length) -> Position:
         x = center.x + radius.value * math.cos(self.value * 2 * math.pi)
         y = center.y + radius.value * math.sin(self.value * 2 * math.pi)
-        return x, y
+        return Position(x=x, y=y)
 
     def __add__(self, other: "Angle") -> "Angle":
         return Angle(value=(self.value + other.value) % 1.0)

@@ -167,6 +167,7 @@ class StrokeDataset(Dataset):
         vae: Any = None,
         vae_device: torch.device = None,
         reconstruct_error_threshold: float = 1e-4,
+        shard_indices: list[int] | None = None,
     ) -> None:
         """Generate a new stroke dataset and save it to disk one shard at a time.
 
@@ -181,26 +182,35 @@ class StrokeDataset(Dataset):
                                           composited RGB images and the VAE round-trip
                                           reconstructions. Raises ``ValueError`` immediately if
                                           exceeded.
+            shard_indices:                Subset of shard indices to generate. When None, all
+                                          shards are generated and the config is saved. When
+                                          provided (e.g. for distributed generation), the caller
+                                          is responsible for saving the config and creating
+                                          ``save_dir`` before calling this method.
         """
         save_dir = config.save_dir
-        save_dir.mkdir(parents=True, exist_ok=True)
-        config.save(save_dir / cls.CONFIG_FILE)
+        if shard_indices is None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            config.save(save_dir / cls.CONFIG_FILE)
 
-        rng = torch.Generator(device="cpu").manual_seed(config.seed)
         stroke_cls = config.stroke_cls
         num_params = len(stroke_cls._field_annotations)
         vae_dev = vae_device or torch.device("cpu")
 
+        indices = shard_indices if shard_indices is not None else list(range(config.num_shards))
+
         logger.info(
-            f"Generating {config.length} '{config.stroke_name}' strokes "
-            f"in {config.num_shards} shard(s) of up to {config.shard_size} each..."
+            f"Generating {len(indices)} shard(s) of '{config.stroke_name}' "
+            f"(up to {config.shard_size} strokes each)..."
         )
 
-        for shard_idx in range(config.num_shards):
+        for shard_idx in indices:
             shard_size = config.shard_length(shard_idx)
             shard_dir = config.shard_dir(shard_idx)
             shard_dir.mkdir(parents=True, exist_ok=True)
 
+            # Per-shard seed so shards can be generated in any order or in parallel.
+            rng = torch.Generator(device="cpu").manual_seed(config.seed + shard_idx)
             logger.info(f"Shard {shard_idx:04d}: generating {shard_size} strokes...")
             strokes, images = _generate_strokes_and_images(
                 stroke_cls, shard_size, config.image_size, rng
@@ -226,7 +236,8 @@ class StrokeDataset(Dataset):
                 np.savez_compressed(shard_dir / cls.LATENTS_FILE, latents=latents_np)
                 logger.info(f"Shard {shard_idx:04d}: latents saved (shape: {latents_np.shape})")
 
-        logger.info(f"Dataset saved to {save_dir}")
+        if shard_indices is None:
+            logger.info(f"Dataset saved to {save_dir}")
 
     def __init__(
         self,
