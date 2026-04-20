@@ -367,6 +367,7 @@ def supcon_loss(
     z_b: torch.Tensor,          # (B, D) — embeddings for view B
     stroke_idx: torch.Tensor,   # (B,)   — integer stroke type labels
     temperature: float,
+    contrastive_mask: torch.Tensor | None = None,  # (B,) bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Supervised Contrastive Loss (Khosla et al., 2020).
 
@@ -374,6 +375,12 @@ def supcon_loss(
     embeddings that share the same stroke_idx as positives for each other.
     This eliminates false negatives that arise in NT-Xent when multiple items
     of the same stroke type happen to appear in the same batch.
+
+    When ``contrastive_mask`` is provided, masked-out samples are excluded
+    from the loss graph on BOTH axes — they neither anchor a row nor serve
+    as a negative/positive candidate for any other row.  Used to keep
+    recon-only strokes out of the contrastive geometry while they still
+    flow through the encoder for rendering.
 
     All branching is done with masked sums and ``clamp(min=1)`` on the
     denominators so the entire function is sync-free (no ``.item()`` / no
@@ -388,12 +395,18 @@ def supcon_loss(
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
     labels = torch.cat([stroke_idx, stroke_idx], dim=0)     # (2B,)
+    valid = (
+        torch.cat([contrastive_mask, contrastive_mask], dim=0)
+        if contrastive_mask is not None
+        else torch.ones(2 * B, dtype=torch.bool, device=z.device)
+    )
 
     sim_raw = z @ z.T   # (2B, 2B) raw cosine similarities
 
-    self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
-    pos_mask  = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask  # (2B, 2B)
-    neg_mask  = ~self_mask & ~pos_mask
+    self_mask  = torch.eye(2 * B, dtype=torch.bool, device=z.device)
+    valid_pair = valid.unsqueeze(0) & valid.unsqueeze(1)
+    pos_mask   = (labels.unsqueeze(0) == labels.unsqueeze(1)) & ~self_mask & valid_pair
+    neg_mask   = ~self_mask & ~pos_mask & valid_pair
 
     # ── Diagnostics ─────────────────────────────────────────────────────
     # Device-side masked means; no host sync.
@@ -405,8 +418,9 @@ def supcon_loss(
 
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
-    # log-denominator: log Σ_{a≠i} exp(sim[i,a])
-    log_denom = torch.logsumexp(sim.masked_fill(self_mask, float("-inf")), dim=1)  # (2B,)
+    # Candidates per row: non-self AND not masked out.
+    candidate_mask = valid.unsqueeze(0) & ~self_mask
+    log_denom = torch.logsumexp(sim.masked_fill(~candidate_mask, float("-inf")), dim=1)
 
     # log-prob of each positive: sim[i,p] - log_denom[i]
     log_prob = sim - log_denom.unsqueeze(1)   # (2B, 2B)
@@ -416,10 +430,12 @@ def supcon_loss(
     n_pos = n_pos_int.clamp(min=1)
     loss_per_row = -(log_prob * pos_mask).sum(dim=1) / n_pos
 
-    # Bias-correct the row mean: weight each row by whether it has any positive,
-    # then divide by the number of valid rows (clamped ≥ 1 to stay sync-free).
-    # When all rows are empty this cleanly returns 0 via 0 / 1.
-    row_weight = (n_pos_int > 0).to(loss_per_row.dtype)
+    # Only valid anchors with at least one positive contribute.  The
+    # nan_to_num handles the (rare) case where a row has zero valid
+    # candidates so log_denom = -inf → log_prob = +inf; in that case the
+    # row's pos_mask is also empty (0 * inf = nan), so we sanitise to 0.
+    row_weight = ((n_pos_int > 0) & valid).to(loss_per_row.dtype)
+    loss_per_row = torch.nan_to_num(loss_per_row, nan=0.0, posinf=0.0, neginf=0.0)
     loss = (loss_per_row * row_weight).sum() / row_weight.sum().clamp(min=1.0)
 
     return loss, pos_sim, neg_sim
@@ -429,12 +445,16 @@ def nt_xent_loss(
     z_a: torch.Tensor,   # (B, D) — embeddings for view A
     z_b: torch.Tensor,   # (B, D) — embeddings for view B
     temperature: float,
+    contrastive_mask: torch.Tensor | None = None,  # (B,) bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normalised temperature-scaled cross-entropy loss (SimCLR / NT-Xent).
 
     For each of the B items the positive pair is the other view of the same
     stroke type (z_a[i] ↔ z_b[i]).  All 2(B-1) remaining embeddings in the
     concatenated batch are treated as negatives.
+
+    When ``contrastive_mask`` is provided, masked-out samples are excluded
+    on both axes (see ``supcon_loss`` for the semantics).
 
     Diagnostics are computed via masked sums and returned as device scalar
     tensors so the function is fully sync-free.
@@ -446,14 +466,21 @@ def nt_xent_loss(
     """
     B = z_a.shape[0]
     z = F.normalize(torch.cat([z_a, z_b], dim=0), dim=1)   # (2B, D)
+    valid = (
+        torch.cat([contrastive_mask, contrastive_mask], dim=0)
+        if contrastive_mask is not None
+        else torch.ones(2 * B, dtype=torch.bool, device=z.device)
+    )
 
     sim_raw = z @ z.T       # (2B, 2B) — raw cosine similarities
 
     self_mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
-    pos_mask  = torch.zeros(2 * B, 2 * B, dtype=torch.bool, device=z.device)
-    pos_mask[:B, B:] = torch.eye(B, dtype=torch.bool, device=z.device)
-    pos_mask[B:, :B] = torch.eye(B, dtype=torch.bool, device=z.device)
-    neg_mask = ~self_mask & ~pos_mask
+    pair_mask = torch.zeros(2 * B, 2 * B, dtype=torch.bool, device=z.device)
+    pair_mask[:B, B:] = torch.eye(B, dtype=torch.bool, device=z.device)
+    pair_mask[B:, :B] = torch.eye(B, dtype=torch.bool, device=z.device)
+    valid_pair = valid.unsqueeze(0) & valid.unsqueeze(1)
+    pos_mask = pair_mask & valid_pair
+    neg_mask = ~self_mask & ~pair_mask & valid_pair
 
     # ── Diagnostics (no temperature, detached from graph) ──────────────
     with torch.no_grad():
@@ -464,11 +491,20 @@ def nt_xent_loss(
 
     # ── Loss ────────────────────────────────────────────────────────────
     sim = sim_raw / temperature
-    sim = sim.masked_fill(self_mask, float("-inf"))
+    # Invalid columns are excluded from the softmax; self is already excluded.
+    candidate_mask = valid.unsqueeze(0) & ~self_mask
+    sim = sim.masked_fill(~candidate_mask, float("-inf"))
 
     labels = (torch.arange(2 * B, device=z.device) + B) % (2 * B)
 
-    return F.cross_entropy(sim, labels), pos_sim, neg_sim
+    # Per-row loss so we can weight by ``valid`` without contaminating the
+    # mean with invalid rows whose positive candidate is also invalid.
+    per_row_loss = F.cross_entropy(sim, labels, reduction="none")
+    per_row_loss = torch.nan_to_num(per_row_loss, nan=0.0, posinf=0.0, neginf=0.0)
+    row_weight = valid.to(per_row_loss.dtype)
+    loss = (per_row_loss * row_weight).sum() / row_weight.sum().clamp(min=1.0)
+
+    return loss, pos_sim, neg_sim
 
 
 # ---------------------------------------------------------------------------
@@ -480,7 +516,8 @@ def _all_gather_with_grad(
     z_a: torch.Tensor,  # (B, D) — local embeddings, view A
     z_b: torch.Tensor,  # (B, D) — local embeddings, view B
     stroke_idx: torch.Tensor,  # (B,)   — local stroke type labels
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    contrastive_mask: torch.Tensor | None,  # (B,) bool or None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """All-gather embeddings across processes to form global negative pool.
 
     Remote slices are stop-grad; the local slice retains the gradient so
@@ -492,7 +529,7 @@ def _all_gather_with_grad(
     """
 
     if not dist.is_initialized() or dist.get_world_size() == 1:
-        return z_a, z_b, stroke_idx
+        return z_a, z_b, stroke_idx, contrastive_mask
 
     world_size = dist.get_world_size()
     rank = dist.get_rank()
@@ -509,10 +546,17 @@ def _all_gather_with_grad(
     gathered_z_a[rank] = z_a
     gathered_z_b[rank] = z_b
 
+    gathered_mask: torch.Tensor | None = None
+    if contrastive_mask is not None:
+        buf = [torch.zeros_like(contrastive_mask) for _ in range(world_size)]
+        dist.all_gather(buf, contrastive_mask.contiguous())
+        gathered_mask = torch.cat(buf, dim=0)
+
     return (
         torch.cat(gathered_z_a, dim=0),
         torch.cat(gathered_z_b, dim=0),
         torch.cat(gathered_idx, dim=0),
+        gathered_mask,
     )
 
 
@@ -535,10 +579,11 @@ def _contrastive_loss(
     stroke_idx: torch.Tensor,
     temperature: float,
     loss_type: str,
+    contrastive_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if loss_type == "supcon":
-        return supcon_loss(z_a, z_b, stroke_idx, temperature)
-    return nt_xent_loss(z_a, z_b, temperature)
+        return supcon_loss(z_a, z_b, stroke_idx, temperature, contrastive_mask)
+    return nt_xent_loss(z_a, z_b, temperature, contrastive_mask)
 
 
 def train_epoch(
@@ -556,6 +601,7 @@ def train_epoch(
     grad_clip: float = 1.0,
     renderer_subsample: float = 1.0,
     profiler: "torch.profiler.profile | None" = None,
+    stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
 ) -> dict[str, float]:
     """Run one training epoch.
 
@@ -621,9 +667,15 @@ def train_epoch(
         loss_recon = F.mse_loss(pred_b, gt_b)
 
         # Contrastive loss on globally-gathered embeddings.
-        z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        contrastive_mask = (
+            stroke_is_contrastive[stroke_idx]
+            if stroke_is_contrastive is not None else None
+        )
+        z_a_g, z_b_g, stroke_idx_g, mask_g = _all_gather_with_grad(
+            z_a, z_b, stroke_idx, contrastive_mask,
+        )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
-            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
+            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
         )
 
         loss = lambda_contrastive * loss_c + lambda_recon * loss_recon
@@ -666,6 +718,7 @@ def evaluate(
     lambda_contrastive: float,
     lambda_recon: float,
     loss_type: str = "supcon",
+    stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
 ) -> dict[str, float]:
     """Compute mean losses + similarity diagnostics over all batches.
 
@@ -698,9 +751,15 @@ def evaluate(
         )
         loss_recon = F.mse_loss(pred_b, gt_b)
 
-        z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
+        contrastive_mask = (
+            stroke_is_contrastive[stroke_idx]
+            if stroke_is_contrastive is not None else None
+        )
+        z_a_g, z_b_g, stroke_idx_g, mask_g = _all_gather_with_grad(
+            z_a, z_b, stroke_idx, contrastive_mask,
+        )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
-            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
+            z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
         )
 
         loss = lambda_contrastive * loss_c + lambda_recon * loss_recon
