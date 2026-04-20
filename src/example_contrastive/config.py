@@ -7,15 +7,19 @@ class StrokeEntry(BaseModel):
     """Per-stroke metadata in ``strokes`` / ``unseen_strokes``.
 
     YAML accepts either the dict form (``{name: foo, weight: 2}``) or the
-    string shorthand (``foo``, equivalent to ``{name: foo}``).  Additional
-    per-stroke flags (e.g. recon-only) will be added as future fields here
-    rather than as new top-level parallel lists.
+    string shorthand (``foo``, equivalent to ``{name: foo}``).
     """
 
     model_config = {"extra": "forbid"}
 
     name: str
     weight: float = Field(default=1.0, ge=0.0)
+
+    # When True, the stroke participates in rendering + reconstruction loss
+    # but is excluded from the contrastive loss (both as anchor and as
+    # candidate).  Used to inject "diversity" strokes that enrich renderer
+    # training without shaping the encoder's cluster geometry.
+    recon_only: bool = False
 
 
 def _derive_weights(weights: list[float], field: str) -> list[float]:
@@ -167,6 +171,17 @@ class ContrastiveConfig(BaseModel):
     # Temperature for the contrastive loss (both supcon and nt_xent).
     temperature: float = 0.07
 
+    # Controls how ``recon_only`` strokes interact with the contrastive loss:
+    #   False (default): fully excluded — neither anchor rows nor negative
+    #                    candidates.  The recon-only embedding is shaped only
+    #                    by the reconstruction gradient.
+    #   True           : excluded as anchors only; still appear as negative
+    #                    candidates for contrastive rows (extra hard
+    #                    negatives).  Their embeddings receive contrastive
+    #                    gradient indirectly via other rows' softmax.
+    # Only the (r, r) pair is always excluded regardless of mode.
+    recon_as_negatives: bool = False
+
     # Weights of the two loss terms:
     #   total = lambda_contrastive * contrastive + lambda_recon * recon
     # Set either to 0 to ablate that term.  Note that with lambda_contrastive=0
@@ -214,6 +229,11 @@ class ContrastiveConfig(BaseModel):
         return _derive_weights(
             [s.weight for s in self.unseen_strokes], "unseen_strokes"
         )
+
+    @property
+    def stroke_is_contrastive(self) -> list[bool]:
+        """Per-stroke mask: True = included in the contrastive loss."""
+        return [not s.recon_only for s in self.strokes]
 
     @model_validator(mode="before")
     @classmethod
@@ -268,6 +288,16 @@ class ContrastiveConfig(BaseModel):
         # Eagerly trip the zero-sum / all-zero-weight checks at load time.
         _ = self.stroke_weights
         _ = self.unseen_stroke_weights
+        # The contrastive loss needs at least two non-recon-only stroke types
+        # for meaningful within-batch negatives — fail fast rather than silently
+        # produce a degenerate zero loss at train time.
+        if self.lambda_contrastive > 0 and sum(self.stroke_is_contrastive) < 2:
+            raise ValueError(
+                "Contrastive loss requires at least 2 strokes with "
+                "recon_only=False; got "
+                f"{sum(self.stroke_is_contrastive)}.  Either set "
+                "lambda_contrastive=0 or un-mark strokes as recon_only."
+            )
 
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")

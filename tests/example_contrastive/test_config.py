@@ -42,7 +42,7 @@ class TestStrokeSchema:
 
     def test_unseen_uses_same_schema(self):
         cfg = _make(
-            strokes=["a"],
+            strokes=["a", "b"],
             unseen_strokes=[{"name": "u", "weight": 2}, "v"],
         )
         assert cfg.unseen_stroke_dataset_dirs == ["strokes/u", "strokes/v"]
@@ -57,7 +57,7 @@ class TestLegacyRatioCompat:
 
     def test_unseen_strokes_ratio_folded(self):
         cfg = _make(
-            strokes=["a"],
+            strokes=["a", "b"],
             unseen_strokes=["u", "v"],
             unseen_strokes_ratio=[3, 1],
         )
@@ -93,3 +93,37 @@ class TestWeightEdgeCases:
     def test_empty_strokes_rejected(self):
         with pytest.raises(ValueError, match="At least one stroke"):
             _make(strokes=[])
+
+
+class TestReconOnly:
+    def test_default_is_false(self):
+        cfg = _make(strokes=["a", "b"])
+        assert cfg.stroke_is_contrastive == [True, True]
+
+    def test_recon_only_excluded_from_contrastive(self):
+        cfg = _make(
+            strokes=[
+                "a",
+                {"name": "b", "recon_only": True},
+                "c",
+            ],
+        )
+        assert cfg.stroke_is_contrastive == [True, False, True]
+
+    def test_fewer_than_two_contrastive_strokes_rejected(self):
+        # Only one stroke remains after masking recon_only — contrastive
+        # loss would be degenerate, so config construction fails.
+        with pytest.raises(ValueError, match="at least 2 strokes"):
+            _make(
+                strokes=["a", {"name": "b", "recon_only": True}],
+                lambda_contrastive=1.0,
+            )
+
+    def test_lambda_contrastive_zero_allows_any_count(self):
+        # Pure-reconstruction runs (lambda_contrastive=0) should not trip the
+        # >= 2 contrastive-stroke check.
+        cfg = _make(
+            strokes=[{"name": "a", "recon_only": True}, "b"],
+            lambda_contrastive=0.0,
+        )
+        assert sum(cfg.stroke_is_contrastive) == 1
