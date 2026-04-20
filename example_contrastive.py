@@ -5,7 +5,7 @@ import hydra
 import torch
 import yaml
 from accelerate import Accelerator
-from accelerate.utils import DistributedDataParallelKwargs, TorchDynamoPlugin
+from accelerate.utils import DistributedDataParallelKwargs, TorchDynamoPlugin, set_seed
 from omegaconf import DictConfig, OmegaConf
 
 import wandb
@@ -28,7 +28,7 @@ from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
 def main(hydra_cfg: DictConfig) -> None:
     cfg = ContrastiveConfig(**OmegaConf.to_container(hydra_cfg, resolve=True))
 
-    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    ddp_kwargs = DistributedDataParallelKwargs(static_graph=True)
     accelerator = Accelerator(
         dynamo_plugin=(
             TorchDynamoPlugin(backend="inductor", mode="default")
@@ -38,6 +38,13 @@ def main(hydra_cfg: DictConfig) -> None:
         kwargs_handlers=[ddp_kwargs],
     )
     device = accelerator.device
+
+    # Seed torch / numpy / random / CUDA on every rank with the SAME seed so
+    # model parameter initialisation is identical across ranks (a prerequisite
+    # for DDP — otherwise the initial broadcast from rank 0 silently discards
+    # each rank's random init).  Per-rank variation of the dataset RNG is
+    # handled separately via ``seed_hash=accelerator.process_index`` below.
+    set_seed(cfg.seed)
 
     # Keep the global batch size constant across any number of GPUs.
     per_process_batch_size = cfg.training.batch_size // accelerator.num_processes
@@ -56,7 +63,8 @@ def main(hydra_cfg: DictConfig) -> None:
     logger.info(
         f"Using device: {device}  |  compile={cfg.training.compile}  |  "
         f"processes={accelerator.num_processes}  |  "
-        f"batch_size={cfg.training.batch_size} global / {per_process_batch_size} per-process"
+        f"batch_size={cfg.training.batch_size} global / {per_process_batch_size} per-process  |  "
+        f"seed={cfg.seed} (dataset_seed={cfg.dataset_seed})"
     )
 
     # Synchronise all processes, then broadcast run_dir from rank 0.
@@ -249,6 +257,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 lambda_recon=cfg.lambda_recon,
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,
+                renderer_subsample=cfg.training.renderer_subsample,
                 profiler=prof,
             )
 
@@ -327,6 +336,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 lambda_recon=cfg.lambda_recon,
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,
+                renderer_subsample=cfg.training.renderer_subsample,
             )
         )
 

@@ -24,7 +24,7 @@ import torch.nn as nn
 
 from ..stroke_embedder import (StrokeEmbedder, StrokeEmbedderConfig,
                                register_stroke_embedder)
-from ..stroke_params import Null, PARAM_TYPE_BY_LABEL
+from ..stroke_params import PARAM_TYPE_BY_LABEL, Null
 from .utils import TYPE_SPECS, fourier_encode
 
 
@@ -111,10 +111,10 @@ class ParamTokenEmbedder(StrokeEmbedder[ParamTokenEmbedderConfig]):
         null_labels = torch.full((B, T), Null.TYPE_LABEL, dtype=torch.long, device=device)
         output = self.type_embed(null_labels)  # (B, T, H)
 
+        # Every ``type_projs[i]`` is run unconditionally on every forward,
+        # even when no stroke slot currently has that type.
         for type_label, spec in TYPE_SPECS.items():
-            mask = (type_labels == type_label)  # (B, T)
-            if not mask.any():
-                continue
+            mask = type_labels == type_label  # (B, T)
 
             # Within-type slot index: 0-indexed rank among matching params.
             slot_idx = (mask.long().cumsum(dim=1) - 1).clamp(min=0)  # (B, T)

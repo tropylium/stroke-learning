@@ -329,21 +329,36 @@ def _reconstruct_cross_view(
     cond: torch.Tensor,  # (B, cond_dim) — from the OTHER view
     target_params: torch.Tensor,  # (B, E, P, 4) — params of the view being reconstructed
     target_latents: torch.Tensor,  # (B, E, C, H, W) — ground-truth latents to match
+    subsample_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Render latents for every example in ``target_params`` using ``cond``.
 
     Broadcasts ``cond`` across the E query examples so one (B, cond_dim) vector
     conditions E separate renderer calls per batch element. Returns the
-    predicted and ground-truth latents both flattened to (B*E, C, H, W) so the
+    predicted and ground-truth latents both flattened to (k, C, H, W) so the
     caller can pass them straight to F.mse_loss.
+
+    If ``subsample_k`` is provided and smaller than B*E, a uniform random
+    subset of size ``subsample_k`` is drawn from the flattened (B*E) axis
+    and only those rendering tasks are executed.  Gradient flow is
+    preserved: autograd correctly routes gradients back to the selected
+    slices of ``cond`` and ``target_params``; unsampled entries receive no
+    gradient contribution this step.
     """
     B, E = target_latents.shape[:2]
+    total = B * E
     params_flat = target_params.flatten(0, 1)  # (B*E, P, 4)
     latents_flat = target_latents.flatten(0, 1)  # (B*E, C, H, W)
     cond_flat = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
 
-    stroke_tokens = stroke_embedder(params_flat)  # (B*E, T, D)
-    pred = renderer(stroke_tokens, cond=cond_flat)  # (B*E, C, H, W)
+    if subsample_k is not None and subsample_k < total:
+        idx = torch.randperm(total, device=cond.device)[:subsample_k]
+        params_flat = params_flat[idx]
+        latents_flat = latents_flat[idx]
+        cond_flat = cond_flat[idx]
+
+    stroke_tokens = stroke_embedder(params_flat)  # (k, T, D)
+    pred = renderer(stroke_tokens, cond=cond_flat)  # (k, C, H, W)
     return pred, latents_flat
 
 
@@ -538,17 +553,27 @@ def train_epoch(
     lambda_recon: float,
     loss_type: str = "supcon",
     grad_clip: float = 1.0,
+    renderer_subsample: float = 1.0,
     profiler: "torch.profiler.profile | None" = None,
 ) -> dict[str, float]:
     """Run one training epoch.
 
     The objective per step is
         loss = contrastive(z_a, z_b, stroke_idx)
-             + 0.5 * lambda_recon * (MSE(renderer(p_a, z_b), l_a)
-                                   + MSE(renderer(p_b, z_a), l_b))
+             + lambda_recon * MSE(renderer(p_b, z_a)[idx], l_b[idx])
 
-    Reconstruction is bidirectional: each view's latents are reconstructed
-    from the OTHER view's conditioning vector, and the two MSEs are averaged.
+    Reconstruction is unidirectional (a → b): view A produces the conditioning
+    ``z_a`` and view B supplies the params/target latents that the renderer
+    reconstructs.  The two views are i.i.d. draws from the same stroke pool
+    (see ``ContrastiveDataset.__getitem__``) so alternating directions adds
+    no information; always rendering one direction halves renderer compute.
+
+    When ``renderer_subsample < 1.0`` a uniform random subset of
+    ``k = int(renderer_subsample * B * E)`` of the B*E flattened render tasks
+    is drawn per step; only those are fed to the renderer.  This further
+    reduces renderer compute at the cost of gradient noise on renderer
+    weights — gradient still flows to every encoder module through the
+    contrastive term (which is unaffected by subsampling).
 
     Contrastive is computed on the globally-gathered embedding set (to preserve
     single-GPU equivalence of the negative pool); reconstruction uses the
@@ -585,14 +610,14 @@ def train_epoch(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        # Bidirectional cross-view reconstruction.  Uses LOCAL z's only.
-        pred_a, gt_a = _reconstruct_cross_view(
-            stroke_embedder, renderer, z_b, va_params, va_latents,
-        )
+        # Unidirectional cross-view reconstruction (a → b).  Uses LOCAL z's only.
+        B, E = vb_latents.shape[:2]
+        sub_k = int(renderer_subsample * B * E) if renderer_subsample < 1.0 else None
         pred_b, gt_b = _reconstruct_cross_view(
             stroke_embedder, renderer, z_a, vb_params, vb_latents,
+            subsample_k=sub_k,
         )
-        loss_recon = 0.5 * (F.mse_loss(pred_a, gt_a) + F.mse_loss(pred_b, gt_b))
+        loss_recon = F.mse_loss(pred_b, gt_b)
 
         # Contrastive loss on globally-gathered embeddings.
         z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
@@ -663,14 +688,13 @@ def evaluate(
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                           vb_latents, vb_params)
 
-        # Bidirectional reconstruction, matching train_epoch.
-        pred_a, gt_a = _reconstruct_cross_view(
-            stroke_embedder, renderer, z_b, va_params, va_latents,
-        )
+        # Unidirectional (a → b) reconstruction, matching train_epoch.
+        # No subsampling in eval so loss_recon is a stable, dataset-wide
+        # average over every item.
         pred_b, gt_b = _reconstruct_cross_view(
             stroke_embedder, renderer, z_a, vb_params, vb_latents,
         )
-        loss_recon = 0.5 * (F.mse_loss(pred_a, gt_a) + F.mse_loss(pred_b, gt_b))
+        loss_recon = F.mse_loss(pred_b, gt_b)
 
         z_a_g, z_b_g, stroke_idx_g = _all_gather_with_grad(z_a, z_b, stroke_idx)
         loss_c, pos_sim, neg_sim = _contrastive_loss(

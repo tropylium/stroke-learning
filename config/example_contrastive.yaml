@@ -40,6 +40,13 @@ augments:
 # Seed for the dataset RNG.
 dataset_seed: 42
 
+# Seed for global RNG (torch / numpy / random / CUDA), applied once at the
+# start of main() via accelerate.utils.set_seed.  Controls model parameter
+# initialisation, dropout masks, and any draw from the default RNG.  Keep
+# distinct from dataset_seed so data ordering and model init can be varied
+# independently.
+seed: 0
+
 # Parent directory under which the per-run directory is created:
 #   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
 # Override to a scratch location (e.g. /tmp/...) for preflight / smoke runs so
@@ -116,6 +123,12 @@ training:
   # give a direct speedup.  Workers are re-forked each epoch so the main
   # process's update_epoch propagates via copy-on-write.
   num_workers: 2
+
+  # Randomly subsample (B * num_examples) rendering tasks per training step.
+  # Reduces renderer compute at the cost of higher variance on the renderer's
+  # gradient.  1.0 = disabled (render every item).  Only applies in
+  # train_epoch; evaluate always renders the full set.
+  renderer_subsample: 1.0
 
   train_size: 9000
   test_size: 1000

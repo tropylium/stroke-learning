@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 def _normalise_ratio(ratio: list[float], n: int, field: str) -> list[float]:
@@ -37,6 +37,16 @@ class ContrastiveTrainingConfig(BaseModel):
     # Workers are re-forked each epoch (persistent_workers=False) so the
     # main-process ``update_epoch`` call propagates via COW fork.
     num_workers: int = 2
+
+    # Fraction of the (B * num_examples) rendering tasks to randomly sample
+    # each step before feeding the renderer.  Reduces renderer compute (which
+    # dominates at current model sizes) at the cost of gradient noise on the
+    # renderer's weights.  Sampling is done over the flattened batch×examples
+    # axis after view-A is chosen as conditioning, so each step still covers
+    # a diverse mixture of stroke types.  Value in (0, 1]; 1.0 disables.
+    # Only applies in train_epoch; evaluate always renders the full set so
+    # reconstruction loss metrics stay stable.
+    renderer_subsample: float = Field(default=1.0, gt=0.0, le=1.0)
 
     # When true, run a single torch.profiler-wrapped training epoch (with a
     # wait/warmup/active schedule) and exit.  Writes the chrome trace to
@@ -106,6 +116,14 @@ class ContrastiveConfig(BaseModel):
 
     # Seed for the dataset RNG.
     dataset_seed: int = 42
+
+    # Seed for global RNG (torch / numpy / random / CUDA) applied once at the
+    # start of main() via ``accelerate.utils.set_seed``.  Controls model
+    # parameter initialisation, dropout masks, and any other draw from the
+    # default RNG.  Held independent from ``dataset_seed`` so data ordering
+    # and model init can be varied separately (e.g. to check reproducibility
+    # vs. run-to-run variance from weight init).
+    seed: int = 0
 
     # Parent directory under which the per-run directory is created:
     #   <run_dir_root>/YYYY-MM-DD/HH-MM-SS_<name>/
