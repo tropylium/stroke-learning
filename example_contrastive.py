@@ -141,7 +141,24 @@ def main(hydra_cfg: DictConfig) -> None:
             for m in [run.stroke_embedder, run.image_embedder,
                       run.example_learner, run.renderer]
         )
-        wandb.log({"model/total_params": total_params}, step=0)
+        # Flat name lists as top-level config keys so categorised stroke sets
+        # are at-a-glance in the WandB UI rather than buried under the nested
+        # ``cfg.strokes`` list of dicts.
+        wandb.config.update({
+            "train_stroke_names":  [s.name for s in cfg.strokes],
+            "unseen_stroke_names": [s.name for s in cfg.unseen_strokes],
+        })
+        stroke_table = wandb.Table(
+            columns=["name", "weight", "unseen"],
+            data=[
+                *[[s.name, s.weight, False] for s in cfg.strokes],
+                *[[s.name, s.weight, True]  for s in cfg.unseen_strokes],
+            ],
+        )
+        wandb.log({
+            "model/total_params": total_params,
+            "config/strokes":     stroke_table,
+        }, step=0)
     else:
         wandb.init(mode="disabled")
         if cfg.wandb.disabled:

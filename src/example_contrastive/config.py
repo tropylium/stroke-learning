@@ -3,18 +3,35 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 
-def _normalise_ratio(ratio: list[float], n: int, field: str) -> list[float]:
-    """Normalise a ratio list to sum to 1, or return [] for uniform sampling."""
-    if not ratio:
+class StrokeEntry(BaseModel):
+    """Per-stroke metadata in ``strokes`` / ``unseen_strokes``.
+
+    YAML accepts either the dict form (``{name: foo, weight: 2}``) or the
+    string shorthand (``foo``, equivalent to ``{name: foo}``).  Additional
+    per-stroke flags (e.g. recon-only) will be added as future fields here
+    rather than as new top-level parallel lists.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: str
+    weight: float = Field(default=1.0, ge=0.0)
+
+
+def _derive_weights(weights: list[float], field: str) -> list[float]:
+    """Normalise per-stroke weights to sum to 1; return [] if all equal.
+
+    An empty list signals "no weights" to downstream ContrastiveDataset
+    (uniform sampling), avoiding an unnecessary WeightedRandomSampler.
+    """
+    if not weights:
         return []
-    if len(ratio) != n:
-        raise ValueError(f"{field} has {len(ratio)} entries but strokes has {n}.")
-    if any(r < 0 for r in ratio):
-        raise ValueError(f"{field} must contain only non-negative values.")
-    total = sum(ratio)
+    total = sum(weights)
     if total == 0:
-        raise ValueError(f"{field} must not sum to zero.")
-    return [r / total for r in ratio]
+        raise ValueError(f"{field} weights must not sum to zero.")
+    if all(w == weights[0] for w in weights):
+        return []
+    return [w / total for w in weights]
 
 
 class ContrastiveTrainingConfig(BaseModel):
@@ -88,19 +105,20 @@ class ContrastiveConfig(BaseModel):
 
     name: str = ""
 
-    # Stroke names resolved to strokes/{name}.  This is the sole source of
-    # truth for which strokes the run uses; ``stroke_dataset_dirs`` is a
-    # derived read-only property (see below).
-    strokes: list[str] = []
+    # Stroke catalogue.  Each entry is a StrokeEntry (see above); string
+    # shorthand ``- foo`` is accepted and normalised to ``{name: foo}``.
+    # ``stroke_dataset_dirs`` / ``stroke_weights`` are derived read-only
+    # properties (see below).
+    strokes: list[StrokeEntry] = []
 
-    # Optional sampling weights, one per entry in strokes (any positive values,
-    # automatically normalised to sum to 1). Defaults to uniform if omitted.
+    # Optional unseen-stroke evaluation set — same schema as ``strokes``.
+    unseen_strokes: list[StrokeEntry] = []
+
+    # Legacy: parallel per-stroke sampling weights.  Preserved for backward
+    # compat with older configs; folded into ``strokes[i].weight`` at load
+    # time (see ``_fold_legacy_ratios`` below).  Prefer inline ``weight:`` on
+    # each stroke entry in new configs.
     strokes_ratio: list[float] = []
-
-    # Unseen stroke evaluation (optional).
-    unseen_strokes: list[str] = []
-
-    # Optional sampling weights for unseen strokes (same conventions).
     unseen_strokes_ratio: list[float] = []
 
     # Number of support examples per view.
@@ -174,38 +192,80 @@ class ContrastiveConfig(BaseModel):
     wandb: ContrastiveWandbConfig
 
     # ------------------------------------------------------------------
-    # Derived read-only properties.  These are intentionally NOT Pydantic
-    # fields so they do not appear in serialised YAML; ``strokes`` and
-    # ``strokes_ratio`` remain the single source of truth across save/load.
+    # Derived read-only properties.  ``strokes`` / ``unseen_strokes`` are
+    # the single source of truth; these are intentionally not fields so
+    # they do not round-trip through YAML.
     # ------------------------------------------------------------------
 
     @property
     def stroke_dataset_dirs(self) -> list[str]:
-        return [f"strokes/{s}" for s in self.strokes]
+        return [f"strokes/{s.name}" for s in self.strokes]
 
     @property
     def unseen_stroke_dataset_dirs(self) -> list[str]:
-        return [f"strokes/{s}" for s in self.unseen_strokes]
+        return [f"strokes/{s.name}" for s in self.unseen_strokes]
 
     @property
     def stroke_weights(self) -> list[float]:
-        return _normalise_ratio(
-            self.strokes_ratio, len(self.strokes), "strokes_ratio"
-        )
+        return _derive_weights([s.weight for s in self.strokes], "strokes")
 
     @property
     def unseen_stroke_weights(self) -> list[float]:
-        return _normalise_ratio(
-            self.unseen_strokes_ratio,
-            len(self.unseen_strokes),
-            "unseen_strokes_ratio",
+        return _derive_weights(
+            [s.weight for s in self.unseen_strokes], "unseen_strokes"
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_legacy_ratios(cls, data):
+        """Accept shorthand string entries and fold legacy ``*_ratio`` lists.
+
+        Runs before per-field validation so ``strokes`` can be a mixed list
+        of strings / dicts coming from YAML, and so conflicts between an
+        inline ``weight:`` and a parallel ratio are caught before the
+        entries are coerced into ``StrokeEntry``.
+        """
+        if not isinstance(data, dict):
+            return data
+        for strokes_key, ratio_key in (
+            ("strokes", "strokes_ratio"),
+            ("unseen_strokes", "unseen_strokes_ratio"),
+        ):
+            raw = data.get(strokes_key) or []
+            entries: list[dict] = []
+            for item in raw:
+                if isinstance(item, str):
+                    entries.append({"name": item})
+                elif isinstance(item, dict):
+                    entries.append(dict(item))
+                else:
+                    # Already a StrokeEntry (e.g. programmatic construction).
+                    entries.append(item)
+            ratio = data.get(ratio_key) or []
+            if ratio:
+                if len(ratio) != len(entries):
+                    raise ValueError(
+                        f"{ratio_key} has {len(ratio)} entries but "
+                        f"{strokes_key} has {len(entries)}."
+                    )
+                for entry, w in zip(entries, ratio):
+                    if not isinstance(entry, dict):
+                        continue
+                    if "weight" in entry:
+                        raise ValueError(
+                            f"Stroke {entry.get('name')!r} has both an inline "
+                            f"weight={entry['weight']} and a {ratio_key} "
+                            f"entry of {w}; remove one."
+                        )
+                    entry["weight"] = w
+            data[strokes_key] = entries
+        return data
 
     @model_validator(mode="after")
     def _validate(self):
         if not self.strokes:
             raise ValueError("At least one stroke must be specified via 'strokes'.")
-        # Trigger ratio validation eagerly (raises on bad lengths / signs / zero-sum).
+        # Eagerly trip the zero-sum / all-zero-weight checks at load time.
         _ = self.stroke_weights
         _ = self.unseen_stroke_weights
 

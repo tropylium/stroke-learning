@@ -1,4 +1,9 @@
-from .config import ContrastiveConfig, ContrastiveTrainingConfig, ContrastiveWandbConfig
+from .config import (
+    ContrastiveConfig,
+    ContrastiveTrainingConfig,
+    ContrastiveWandbConfig,
+    StrokeEntry,
+)
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
 from .run import ContrastiveRun
 from .setup import (
@@ -26,6 +31,7 @@ __all__ = [
     "ContrastiveDataset",
     "ContrastiveDatasetConfig",
     "ContrastiveRun",
+    "StrokeEntry",
     "cross_pool_neg_sim",
     "cross_pool_similarity_matrix",
     "embed_similarity_matrix",
