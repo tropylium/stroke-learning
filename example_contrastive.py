@@ -115,7 +115,8 @@ def main(hydra_cfg: DictConfig) -> None:
         f"Dataset: {run.dataset.config.length} data points | "
         f"train={cfg.training.train_size}, test={cfg.training.test_size} | "
         f"num_examples={cfg.num_examples}, temperature={cfg.temperature}, "
-        f"loss_type={cfg.loss_type}, lambda_recon={cfg.lambda_recon}"
+        f"loss_type={cfg.loss_type}, "
+        f"lambda_contrastive={cfg.lambda_contrastive}, lambda_recon={cfg.lambda_recon}"
     )
     logger.info(f"Scheduler: {cfg.training.scheduler}  warmup: {cfg.training.warmup_epochs} epochs")
     logger.info(
@@ -164,6 +165,7 @@ def main(hydra_cfg: DictConfig) -> None:
             dataloader,
             device,
             temperature=cfg.temperature,
+            lambda_contrastive=cfg.lambda_contrastive,
             lambda_recon=cfg.lambda_recon,
             loss_type=cfg.loss_type,
         ))
@@ -211,6 +213,7 @@ def main(hydra_cfg: DictConfig) -> None:
         fig_rec = reconstruction_grid_figure(
             run.stroke_embedder, run.renderer, run.vae, eval_views,
             title=f"reconstruction/{tag}",
+            vis_batch_size=cfg.wandb.vis_batch_size,
         )
         wandb.log({f"reconstruction/{tag}": wandb.Image(fig_rec)}, step=step)
         plt.close(fig_rec)
@@ -254,6 +257,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 run.optimizer,
                 device,
                 temperature=cfg.temperature,
+                lambda_contrastive=cfg.lambda_contrastive,
                 lambda_recon=cfg.lambda_recon,
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,
@@ -333,6 +337,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 run.optimizer,
                 device,
                 temperature=cfg.temperature,
+                lambda_contrastive=cfg.lambda_contrastive,
                 lambda_recon=cfg.lambda_recon,
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,

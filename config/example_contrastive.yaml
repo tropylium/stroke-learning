@@ -59,10 +59,11 @@ loss_type: supcon
 # Contrastive loss temperature.
 temperature: 0.07
 
-# Weight of the cross-view reconstruction loss added to the contrastive loss:
-#   total = contrastive + lambda_recon * MSE(renderer(params_b, z_a), latents_b)
-# Set to 0 to ablate reconstruction (renderer is still built but gets no
-# gradient, so the saved weights will be random).
+# Weights of the two loss terms:
+#   total = lambda_contrastive * contrastive
+#         + lambda_recon       * MSE(renderer(params_b, z_a), latents_b)
+# Set either to 0 to ablate that term.
+lambda_contrastive: 1.0
 lambda_recon: 1.0
 
 # HuggingFace VAE model ID used to decode latent tensors for visualisation.
@@ -152,6 +153,9 @@ wandb:
   notes: null
   log_interval: 1
   test_interval: 20
+  # Number of (original, reconstruction) example pairs per stroke type in the
+  # reconstruction grid.  Clamped at runtime to min(vis_batch_size, num_examples).
+  vis_batch_size: 3
 
 hydra:
   output_subdir: null

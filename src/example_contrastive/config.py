@@ -76,6 +76,12 @@ class ContrastiveWandbConfig(BaseModel):
     log_interval: int = 1
     test_interval: int = 20
 
+    # Number of (original, reconstruction) example pairs shown per stroke type
+    # in the reconstruction grid.  Clamped at runtime to the number of examples
+    # actually available (``num_examples`` in view B), so setting this higher
+    # than ``num_examples`` is harmless.
+    vis_batch_size: int = Field(default=3, ge=1)
+
 
 class ContrastiveConfig(BaseModel):
     model_config = {"extra": "ignore"}
@@ -143,10 +149,14 @@ class ContrastiveConfig(BaseModel):
     # Temperature for the contrastive loss (both supcon and nt_xent).
     temperature: float = 0.07
 
-    # Weight of the cross-view reconstruction loss (MSE in latent space) added
-    # to the contrastive loss:  total = contrastive + lambda_recon * recon.
-    # Set to 0 to ablate reconstruction; the renderer is still built and
-    # evaluated but does not receive gradients.
+    # Weights of the two loss terms:
+    #   total = lambda_contrastive * contrastive + lambda_recon * recon
+    # Set either to 0 to ablate that term.  Note that with lambda_contrastive=0
+    # the encoder stack still receives gradient through the reconstruction
+    # term (z_a conditions the renderer); with lambda_recon=0 the renderer is
+    # still built and evaluated but receives no gradient, so its saved weights
+    # will be random.
+    lambda_contrastive: float = 1.0
     lambda_recon: float = 1.0
 
     # HuggingFace VAE model ID used to decode latent tensors for visualisation.
@@ -234,6 +244,10 @@ class ContrastiveConfig(BaseModel):
             "hidden_size": self.embedding_dim,
         }
 
+        if self.lambda_contrastive < 0:
+            raise ValueError(
+                f"lambda_contrastive must be >= 0, got {self.lambda_contrastive}"
+            )
         if self.lambda_recon < 0:
             raise ValueError(f"lambda_recon must be >= 0, got {self.lambda_recon}")
 

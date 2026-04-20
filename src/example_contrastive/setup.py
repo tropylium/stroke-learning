@@ -550,6 +550,7 @@ def train_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     temperature: float,
+    lambda_contrastive: float,
     lambda_recon: float,
     loss_type: str = "supcon",
     grad_clip: float = 1.0,
@@ -559,8 +560,8 @@ def train_epoch(
     """Run one training epoch.
 
     The objective per step is
-        loss = contrastive(z_a, z_b, stroke_idx)
-             + lambda_recon * MSE(renderer(p_b, z_a)[idx], l_b[idx])
+        loss = lambda_contrastive * contrastive(z_a, z_b, stroke_idx)
+             + lambda_recon       * MSE(renderer(p_b, z_a)[idx], l_b[idx])
 
     Reconstruction is unidirectional (a → b): view A produces the conditioning
     ``z_a`` and view B supplies the params/target latents that the renderer
@@ -625,7 +626,7 @@ def train_epoch(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
         )
 
-        loss = loss_c + lambda_recon * loss_recon
+        loss = lambda_contrastive * loss_c + lambda_recon * loss_recon
         loss.backward()
 
         if grad_clip > 0:
@@ -662,6 +663,7 @@ def evaluate(
     dataloader: DataLoader,
     device: torch.device,
     temperature: float,
+    lambda_contrastive: float,
     lambda_recon: float,
     loss_type: str = "supcon",
 ) -> dict[str, float]:
@@ -701,7 +703,7 @@ def evaluate(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type
         )
 
-        loss = loss_c + lambda_recon * loss_recon
+        loss = lambda_contrastive * loss_c + lambda_recon * loss_recon
 
         totals["loss"]             += loss.detach()
         totals["loss_contrastive"] += loss_c.detach()
@@ -923,13 +925,16 @@ def reconstruction_grid_figure(
     vae: Any,
     eval_views: dict[str, Any],
     title: str = "Cross-view reconstruction",
+    vis_batch_size: int = 1,
 ) -> Figure:
-    """Build a 2×K figure of originals (top) vs reconstructions (bottom).
+    """Build a (2N)×K figure of originals + reconstructions per stroke type.
 
     For each stroke type k we use view-A's conditioning vector ``z_a[k]`` to
-    reconstruct the first example of view B (``vb_latents[k, 0]``). The pair
-    is deterministic given the seed used when the ``eval_views`` dict was
-    produced, so the same images appear across epochs.
+    reconstruct the first ``N = min(vis_batch_size, E)`` examples of view B
+    (``vb_latents[k, :N]``).  Rows are grouped in (original, recon) pairs per
+    example: row 0 = original 0, row 1 = recon 0, row 2 = original 1, row 3 =
+    recon 1, …  The grid is deterministic given the seed used when the
+    ``eval_views`` dict was produced, so the same images appear across epochs.
     """
     for m in [stroke_embedder, renderer]:
         m.eval()
@@ -939,36 +944,44 @@ def reconstruction_grid_figure(
     vb_latents = eval_views["vb_latents"]   # (K, E, C, H, W)
     vb_params  = eval_views["vb_params"]    # (K, E, P, 4)
 
-    # Use the first example of view B per stroke type as the recon target.
-    target_lat = vb_latents[:, 0]            # (K, C, H, W)
-    target_par = vb_params[:, 0]             # (K, P, 4)
+    K, E = vb_latents.shape[:2]
+    N = max(1, min(vis_batch_size, E))
 
-    stroke_tokens = stroke_embedder(target_par)       # (K, T, D)
-    pred_lat = renderer(stroke_tokens, cond=z_a)      # (K, C, H, W)
+    # Render N examples per stroke type.  Flatten (K, N) to (K*N,) for one
+    # renderer call; each of the N examples within a stroke is conditioned
+    # on the same z_a[k] (broadcast across the N axis).
+    target_lat = vb_latents[:, :N].reshape(K * N, *vb_latents.shape[2:])  # (K*N, C, H, W)
+    target_par = vb_params[:, :N].reshape(K * N, *vb_params.shape[2:])   # (K*N, P, 4)
+    cond_flat  = z_a.unsqueeze(1).expand(-1, N, -1).reshape(K * N, -1)   # (K*N, D)
 
-    # Decode via VAE to RGB in [0, 1].
-    gt_rgb   = vae_decode(vae, target_lat).detach().cpu().clamp(0, 1)  # (K, 3, H, W)
-    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)    # (K, 3, H, W)
-    gt_np   = gt_rgb.permute(0, 2, 3, 1).numpy()     # (K, H, W, 3)
-    pred_np = pred_rgb.permute(0, 2, 3, 1).numpy()
+    stroke_tokens = stroke_embedder(target_par)                # (K*N, T, D)
+    pred_lat = renderer(stroke_tokens, cond=cond_flat)         # (K*N, C, H, W)
 
-    K = len(labels)
-    fig = Figure(figsize=(max(4, K * 1.6), 3.6))
+    # Decode via VAE to RGB in [0, 1], then reshape back to (K, N, H, W, 3).
+    gt_rgb   = vae_decode(vae, target_lat).detach().cpu().clamp(0, 1)    # (K*N, 3, H, W)
+    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)      # (K*N, 3, H, W)
+    gt_np   = gt_rgb.permute(0, 2, 3, 1).reshape(K, N, *gt_rgb.shape[2:], 3).numpy()
+    pred_np = pred_rgb.permute(0, 2, 3, 1).reshape(K, N, *pred_rgb.shape[2:], 3).numpy()
+
+    fig = Figure(figsize=(max(4, K * 1.6), 1.8 * 2 * N + 0.4))
     FigureCanvasAgg(fig)
-    axes = fig.subplots(2, K, squeeze=False)
+    axes = fig.subplots(2 * N, K, squeeze=False)
 
-    for k in range(K):
-        ax_gt   = axes[0, k]
-        ax_pred = axes[1, k]
-        ax_gt.imshow(gt_np[k])
-        ax_pred.imshow(pred_np[k])
-        ax_gt.set_title(labels[k], fontsize=8)
-        for ax in (ax_gt, ax_pred):
-            ax.set_xticks([])
-            ax.set_yticks([])
+    for n in range(N):
+        row_gt, row_pred = 2 * n, 2 * n + 1
+        for k in range(K):
+            ax_gt   = axes[row_gt, k]
+            ax_pred = axes[row_pred, k]
+            ax_gt.imshow(gt_np[k, n])
+            ax_pred.imshow(pred_np[k, n])
+            if n == 0:
+                ax_gt.set_title(labels[k], fontsize=8)
+            for ax in (ax_gt, ax_pred):
+                ax.set_xticks([])
+                ax.set_yticks([])
+        axes[row_gt, 0].set_ylabel(f"orig {n}", fontsize=9)
+        axes[row_pred, 0].set_ylabel(f"recon {n}", fontsize=9)
 
-    axes[0, 0].set_ylabel("original", fontsize=9)
-    axes[1, 0].set_ylabel("recon", fontsize=9)
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
     return fig
