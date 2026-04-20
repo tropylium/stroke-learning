@@ -1,5 +1,7 @@
 defaults:
+  - stroke_embedder: param_token
   - image_embedder: conv_stem
+  - example_learner: pooling_transformer
   - stroke_renderer: dit_renderer
   - _self_
   - override hydra/hydra_logging: disabled
@@ -69,31 +71,9 @@ lambda_recon: 1.0
 # HuggingFace VAE model ID used to decode latent tensors for visualisation.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
-# Stroke embedder config. Only type and model-specific hyperparameters are
-# needed here — max_tokens, proj_dim, and num_stroke_params are injected
-# automatically from max_num_params, embedding_dim, and the stroke dataset.
-stroke_embedder:
-  type: param_token
-  num_freqs: 4
-
-# Image embedder config is loaded from config/image_embedder/<type>.yaml via
-# the defaults list above (default: latent_patch). embedding_dim is injected
-# from the global embedding_dim at validation time; image_size and
-# image_channels are injected at model-build time from the stroke dataset's
-# latent size and the VAE channel count.
-
-# Example learner config. hidden_size, cond_dim, and num_examples are injected
-# from embedding_dim and num_examples automatically.
 example_learner:
-  type: pooling_transformer
   num_layers: 4
-  num_heads: 6
   dropout: 0.1
-
-# Stroke renderer config is loaded from config/stroke_renderer/<type>.yaml via
-# the defaults list above (default: dit_renderer). hidden_size is propagated
-# from embedding_dim; embedding_dim, image_size, image_channels,
-# num_stroke_tokens, and cond_dim are injected at build time.
 
 training:
   epochs: 200
@@ -154,7 +134,7 @@ wandb:
   log_interval: 1
   test_interval: 20
   # Number of (original, reconstruction) example pairs per stroke type in the
-  # reconstruction grid.  Clamped at runtime to min(vis_batch_size, num_examples).
+  # reconstruction grid. 
   vis_batch_size: 3
 
 hydra:

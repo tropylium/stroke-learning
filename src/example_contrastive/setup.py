@@ -782,6 +782,118 @@ def similarity_grid_figure(
     return fig
 
 
+def similarity_grid_plotly(
+    sim: np.ndarray,  # (R, C) cosine-similarity matrix
+    labels: list[str],  # R row labels (view A stroke types)
+    col_labels: list[str] | None = None,  # C col labels (defaults to ``labels``)
+    col_split: int | None = None,  # draw vertical separator after this col
+    title: str = "Cosine similarity",
+    x_label: str = "view B",
+    y_label: str = "view A",
+    max_ticklabels: int = 40,
+):
+    """Render a cosine-similarity matrix as an interactive Plotly heatmap.
+
+    One pixel-per-cell heatmap with hover tooltips showing the exact row/col
+    stroke names and similarity value. Scales gracefully to hundreds of
+    stroke types — identification is handled by hover, so the visual stays
+    compact regardless of K.
+
+    Mirrors :func:`similarity_grid_figure`'s signature so the two are
+    interchangeable at call sites (the matplotlib version is kept as a
+    fallback for contexts where interactive Plotly panels aren't desired).
+
+    Args:
+        sim:            (R, C) numpy array of cosine similarities in [-1, 1].
+        labels:         Row tick labels (R entries).  Also used for columns
+                        when ``col_labels`` is None.
+        col_labels:     Column tick labels (C entries).
+        col_split:      Optional column index at which to draw a vertical
+                        dashed separator (for rectangular cross-pool grids).
+        title:          Figure title.
+        x_label:        X-axis label.
+        y_label:        Y-axis label.
+        max_ticklabels: When R or C exceeds this threshold, axis tick labels
+                        are suppressed and identification is delegated to
+                        hover.  Keeps the rendering readable at large K.
+
+    Returns:
+        A ``plotly.graph_objects.Figure``.  Pass directly to
+        ``wandb.log({"key": fig})`` — wandb auto-detects Plotly figures.
+    """
+    import plotly.graph_objects as go
+
+    R = len(labels)
+    if col_labels is None:
+        col_labels = labels
+    C = len(col_labels)
+
+    # Plotly default has y=0 at the bottom; matplotlib imshow has y=0 at the
+    # top.  Reverse the y axis so orientation matches the matplotlib version
+    # (row 0 at top), keeping visual continuity for readers of this codebase.
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=sim,
+            x=col_labels,
+            y=labels,
+            zmin=-1.0,
+            zmax=1.0,
+            colorscale="RdBu",
+            reversescale=True,  # high = red, low = blue (matches matplotlib RdBu_r)
+            colorbar=dict(title="sim", thickness=12),
+            hovertemplate=(
+                f"{y_label}: %{{y}}<br>"
+                f"{x_label}: %{{x}}<br>"
+                "sim: %{z:.3f}<extra></extra>"
+            ),
+        )
+    )
+
+    # Keep cells square at any K.  The y-axis scale is anchored to x so
+    # browser zoom preserves aspect ratio.
+    show_ticks = max(R, C) <= max_ticklabels
+    fig.update_xaxes(
+        title=x_label,
+        side="bottom",
+        tickangle=-45,
+        tickfont=dict(size=9),
+        showticklabels=show_ticks,
+        type="category",
+        constrain="domain",
+    )
+    fig.update_yaxes(
+        title=y_label,
+        autorange="reversed",
+        tickfont=dict(size=9),
+        showticklabels=show_ticks,
+        type="category",
+        scaleanchor="x",
+        scaleratio=1,
+    )
+
+    if col_split is not None and 0 < col_split < C:
+        # Draw a vertical dashed separator between column groups.  On a
+        # plotly categorical axis, the boundary between column index
+        # ``col_split - 1`` and ``col_split`` sits at x = col_split - 0.5.
+        fig.add_shape(
+            type="line",
+            xref="x", yref="paper",
+            x0=col_split - 0.5, x1=col_split - 0.5,
+            y0=0, y1=1,
+            line=dict(color="black", width=1.2, dash="dash"),
+        )
+
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=12)),
+        margin=dict(l=80, r=40, t=60, b=80),
+        # Size scales mildly with K but is capped so the wandb panel stays
+        # bounded; hover handles identification at large K.
+        width=min(1100, max(420, 18 * C + 160)),
+        height=min(1100, max(420, 18 * R + 160)),
+    )
+    return fig
+
+
 @torch.no_grad()
 def sample_eval_views(
     stroke_embedder: nn.Module,
@@ -790,21 +902,28 @@ def sample_eval_views(
     dataset,                # ContrastiveDataset
     device: torch.device,
     seed: int = 0,
+    vis_batch_size: int = 0,
 ) -> dict[str, Any]:
     """Sample one (view_a, view_b) pair per stroke type and embed both views.
 
     Uses ``dataset.sample_by_stroke_idx`` so the sampled pair is deterministic
     given ``seed``; call with the same seed across epochs to keep the same
-    evaluation pair throughout a run.
+    evaluation pair throughout a run.  When ``vis_batch_size > 0`` an extra
+    pool of visualisation targets (disjoint from view A/B) is also drawn per
+    stroke type — useful for building a reconstruction grid whose row count
+    is decoupled from ``num_examples``.
 
     Returns a dict with keys:
-        labels:     list[str]              — K stroke names
-        va_latents: (K, E, C, H, W) tensor on ``device``
-        va_params:  (K, E, P, 4)           on ``device``
-        vb_latents: (K, E, C, H, W)        on ``device``
-        vb_params:  (K, E, P, 4)           on ``device``
-        z_a:        (K, cond_dim)          — raw (un-normalised) embeddings
-        z_b:        (K, cond_dim)
+        labels:      list[str]                 — K stroke names
+        va_latents:  (K, E, C, H, W) tensor on ``device``
+        va_params:   (K, E, P, 4)              on ``device``
+        vb_latents:  (K, E, C, H, W)           on ``device``
+        vb_params:   (K, E, P, 4)              on ``device``
+        z_a:         (K, cond_dim)             — raw (un-normalised) embeddings
+        z_b:         (K, cond_dim)
+        vis_latents: (K, vis_batch_size, C, H, W) on ``device``  [present iff
+                     ``vis_batch_size > 0``]
+        vis_params:  (K, vis_batch_size, P, 4)    on ``device``  [ditto]
 
     The raw latents and parameters are retained so downstream visualisation
     (e.g. reconstruction grid) can reuse them without re-sampling.
@@ -814,14 +933,20 @@ def sample_eval_views(
 
     va_lat_list, va_par_list = [], []
     vb_lat_list, vb_par_list = [], []
+    vis_lat_list, vis_par_list = [], []
     labels: list[str] = []
 
     for k, ds in enumerate(dataset.config.stroke_datasets):
-        va_lat, va_par, vb_lat, vb_par = dataset.sample_by_stroke_idx(k, seed=seed)
+        va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_stroke_idx(
+            k, seed=seed, vis_batch_size=vis_batch_size,
+        )
         va_lat_list.append(va_lat.to(device))
         va_par_list.append(va_par.to(device))
         vb_lat_list.append(vb_lat.to(device))
         vb_par_list.append(vb_par.to(device))
+        if vis_batch_size > 0:
+            vis_lat_list.append(vis_lat.to(device))
+            vis_par_list.append(vis_par.to(device))
         labels.append(ds.config.stroke_name)
 
     va_latents = torch.stack(va_lat_list, dim=0)  # (K, E, C, H, W)
@@ -834,7 +959,7 @@ def sample_eval_views(
     z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
                       vb_latents, vb_params)   # (K, D)
 
-    return {
+    out = {
         "labels":     labels,
         "va_latents": va_latents,
         "va_params":  va_params,
@@ -843,6 +968,10 @@ def sample_eval_views(
         "z_a":        z_a,
         "z_b":        z_b,
     }
+    if vis_batch_size > 0:
+        out["vis_latents"] = torch.stack(vis_lat_list, dim=0)  # (K, V, C, H, W)
+        out["vis_params"]  = torch.stack(vis_par_list, dim=0)  # (K, V, P, 4)
+    return out
 
 
 def embed_similarity_matrix(
@@ -925,33 +1054,41 @@ def reconstruction_grid_figure(
     vae: Any,
     eval_views: dict[str, Any],
     title: str = "Cross-view reconstruction",
-    vis_batch_size: int = 1,
 ) -> Figure:
     """Build a (2N)×K figure of originals + reconstructions per stroke type.
 
-    For each stroke type k we use view-A's conditioning vector ``z_a[k]`` to
-    reconstruct the first ``N = min(vis_batch_size, E)`` examples of view B
-    (``vb_latents[k, :N]``).  Rows are grouped in (original, recon) pairs per
-    example: row 0 = original 0, row 1 = recon 0, row 2 = original 1, row 3 =
-    recon 1, …  The grid is deterministic given the seed used when the
-    ``eval_views`` dict was produced, so the same images appear across epochs.
+    Reads the visualisation pool from ``eval_views["vis_latents"]`` /
+    ``eval_views["vis_params"]`` (shape ``(K, N, ...)``), which is disjoint
+    from view A / view B so the reconstruction targets are not re-used as
+    conditioning examples.  For each stroke type k we condition the renderer
+    on ``z_a[k]`` and reconstruct all N visualisation examples.  Rows are
+    grouped in (original, recon) pairs per example: row 0 = original 0, row 1
+    = recon 0, row 2 = original 1, row 3 = recon 1, … The grid is
+    deterministic given the seed used when the ``eval_views`` dict was
+    produced, so the same images appear across epochs.
     """
     for m in [stroke_embedder, renderer]:
         m.eval()
 
-    labels     = eval_views["labels"]
-    z_a        = eval_views["z_a"]          # (K, D)
-    vb_latents = eval_views["vb_latents"]   # (K, E, C, H, W)
-    vb_params  = eval_views["vb_params"]    # (K, E, P, 4)
+    if "vis_latents" not in eval_views or "vis_params" not in eval_views:
+        raise ValueError(
+            "reconstruction_grid_figure requires eval_views to include "
+            "'vis_latents' and 'vis_params'; call sample_eval_views with "
+            "vis_batch_size > 0."
+        )
 
-    K, E = vb_latents.shape[:2]
-    N = max(1, min(vis_batch_size, E))
+    labels      = eval_views["labels"]
+    z_a         = eval_views["z_a"]            # (K, D)
+    vis_latents = eval_views["vis_latents"]    # (K, N, C, H, W)
+    vis_params  = eval_views["vis_params"]     # (K, N, P, 4)
+
+    K, N = vis_latents.shape[:2]
 
     # Render N examples per stroke type.  Flatten (K, N) to (K*N,) for one
     # renderer call; each of the N examples within a stroke is conditioned
     # on the same z_a[k] (broadcast across the N axis).
-    target_lat = vb_latents[:, :N].reshape(K * N, *vb_latents.shape[2:])  # (K*N, C, H, W)
-    target_par = vb_params[:, :N].reshape(K * N, *vb_params.shape[2:])   # (K*N, P, 4)
+    target_lat = vis_latents.reshape(K * N, *vis_latents.shape[2:])  # (K*N, C, H, W)
+    target_par = vis_params.reshape(K * N, *vis_params.shape[2:])    # (K*N, P, 4)
     cond_flat  = z_a.unsqueeze(1).expand(-1, N, -1).reshape(K * N, -1)   # (K*N, D)
 
     stroke_tokens = stroke_embedder(target_par)                # (K*N, T, D)

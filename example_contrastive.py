@@ -18,7 +18,7 @@ from src.example_contrastive.setup import (
     evaluate,
     reconstruction_grid_figure,
     sample_eval_views,
-    similarity_grid_figure,
+    similarity_grid_plotly,
     train_epoch,
 )
 from src.strokes_v2 import strokes as _register_strokes  # noqa: F401
@@ -178,6 +178,7 @@ def main(hydra_cfg: DictConfig) -> None:
             run.example_learner,
             dataset,
             device,
+            vis_batch_size=cfg.wandb.vis_batch_size,
         )
 
     def _log_viz(eval_views, tag: str, step: int, cross_against=None) -> None:
@@ -195,25 +196,26 @@ def main(hydra_cfg: DictConfig) -> None:
 
         if cross_against is None:
             sim, labels = embed_similarity_matrix(eval_views)
-            fig_sim = similarity_grid_figure(sim, labels, title=f"sim_grid/{tag}")
+            fig_sim = similarity_grid_plotly(sim, labels, title=f"sim_grid/{tag}")
         else:
             sim, row_labels, col_labels, col_split = cross_pool_similarity_matrix(
                 eval_views, cross_against,
             )
-            fig_sim = similarity_grid_figure(
+            fig_sim = similarity_grid_plotly(
                 sim, row_labels,
                 col_labels=col_labels,
                 col_split=col_split,
                 title=f"sim_grid/{tag}",
                 x_label=f"view B ({tag}) | view A (train)",
             )
-        wandb.log({f"sim_grid/{tag}": wandb.Image(fig_sim)}, step=step)
-        plt.close(fig_sim)
+        # wandb auto-detects plotly figures passed directly to wandb.log;
+        # this keeps the panel interactive (hover -> stroke labels) and
+        # keeps per-step payload small at large K.
+        wandb.log({f"sim_grid/{tag}": fig_sim}, step=step)
 
         fig_rec = reconstruction_grid_figure(
             run.stroke_embedder, run.renderer, run.vae, eval_views,
             title=f"reconstruction/{tag}",
-            vis_batch_size=cfg.wandb.vis_batch_size,
         )
         wandb.log({f"reconstruction/{tag}": wandb.Image(fig_rec)}, step=step)
         plt.close(fig_rec)

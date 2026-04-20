@@ -220,18 +220,36 @@ class ContrastiveDataset(Dataset):
         self,
         stroke_idx: int,
         seed: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample one (view_a, view_b) pair from a specific stroke type.
+        vis_batch_size: int = 0,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor,
+    ]:
+        """Sample one (view_a, view_b, vis) triple from a specific stroke type.
+
+        The first two pools (view A/B, each of size ``num_examples``) are what
+        the example learner consumes to build its conditioning embedding.  The
+        optional third pool (``vis_batch_size`` strokes, defaulting to empty)
+        is intended purely for visualisation — e.g. a reconstruction grid that
+        should be decoupled from ``num_examples`` — and is drawn without
+        replacement alongside view A/B so no stroke instance is shared across
+        the three pools.  The same per-item augment pipeline is applied to all
+        three.
 
         Args:
-            stroke_idx: Index into config.stroke_datasets.
-            seed:       Optional RNG seed; defaults to config.seed + stroke_idx.
+            stroke_idx:     Index into ``config.stroke_datasets``.
+            seed:           Optional RNG seed; defaults to ``config.seed + stroke_idx``.
+            vis_batch_size: Number of additional strokes to sample for the
+                            visualisation pool.  Set to 0 to skip.
 
         Returns:
             view_a_latents: (num_examples, C, H, W)
             view_a_params:  (num_examples, max_num_params, 4)
             view_b_latents: (num_examples, C, H, W)
             view_b_params:  (num_examples, max_num_params, 4)
+            vis_latents:    (vis_batch_size, C, H, W)
+            vis_params:     (vis_batch_size, max_num_params, 4)
         """
         if seed is None:
             seed = (self.effective_seed + stroke_idx) & 0xFFFFFFFF
@@ -239,29 +257,52 @@ class ContrastiveDataset(Dataset):
 
         ds = self.config.stroke_datasets[stroke_idx]
         ne = self.config.num_examples
-        n  = 2 * ne
+        n  = 2 * ne + vis_batch_size
 
         if self.config.stroke_ranges is not None:
             start, end = self.config.stroke_ranges[stroke_idx]
             pool_size = end - start
+            if pool_size < n:
+                raise ValueError(
+                    f"sample_by_stroke_idx: stroke_datasets[{stroke_idx}] "
+                    f"(stroke_name='{ds.config.stroke_name}') pool size {pool_size} "
+                    f"< 2 * num_examples + vis_batch_size = {n}."
+                )
             perm = torch.randperm(pool_size, generator=rng)[:n] + start
         else:
+            if len(ds) < n:
+                raise ValueError(
+                    f"sample_by_stroke_idx: stroke_datasets[{stroke_idx}] "
+                    f"(stroke_name='{ds.config.stroke_name}') size {len(ds)} "
+                    f"< 2 * num_examples + vis_batch_size = {n}."
+                )
             perm = torch.randperm(len(ds), generator=rng)[:n]
 
         view_a_idx = perm[:ne]
-        view_b_idx = perm[ne:]
+        view_b_idx = perm[ne:2 * ne]
+        vis_idx    = perm[2 * ne:]
 
         view_a_latents = ds.latent_tensors[view_a_idx]
         view_b_latents = ds.latent_tensors[view_b_idx]
         view_a_params  = ds.stroke_param_tensors[view_a_idx]
         view_b_params  = ds.stroke_param_tensors[view_b_idx]
+        vis_latents    = ds.latent_tensors[vis_idx]
+        vis_params     = ds.stroke_param_tensors[vis_idx]
 
-        # Apply the same augments used by __getitem__ for item index 0
+        # Apply the same augments used by __getitem__ for item index 0.
+        # All three pools share the same augment instances so any random
+        # decisions (e.g. permutation order) are consistent across them.
         for aug in self._augments[0]:
             view_a_params = aug.tensor_forward(view_a_params)
             view_b_params = aug.tensor_forward(view_b_params)
+            if vis_batch_size > 0:
+                vis_params = aug.tensor_forward(vis_params)
 
-        return view_a_latents, view_a_params, view_b_latents, view_b_params
+        return (
+            view_a_latents, view_a_params,
+            view_b_latents, view_b_params,
+            vis_latents,    vis_params,
+        )
 
     def __len__(self) -> int:
         return self.config.length
