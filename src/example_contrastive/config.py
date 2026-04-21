@@ -182,6 +182,9 @@ class ContrastiveConfig(BaseModel):
     # Only the (r, r) pair is always excluded regardless of mode.
     recon_as_negatives: bool = False
 
+    # Variable-length example prefixes
+    variable_prefix: bool = False
+
     # Weights of the two loss terms:
     #   total = lambda_contrastive * contrastive + lambda_recon * recon
     # Set either to 0 to ablate that term.  Note that with lambda_contrastive=0

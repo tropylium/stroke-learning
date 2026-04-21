@@ -197,6 +197,7 @@ def main(hydra_cfg: DictConfig) -> None:
             loss_type=cfg.loss_type,
             stroke_is_contrastive=stroke_is_contrastive if apply_mask else None,
             recon_as_negatives=cfg.recon_as_negatives,
+            variable_prefix=cfg.variable_prefix,
         ))
 
     def _sample_eval_views(dataset):
@@ -309,6 +310,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 profiler=prof,
                 stroke_is_contrastive=stroke_is_contrastive,
                 recon_as_negatives=cfg.recon_as_negatives,
+                variable_prefix=cfg.variable_prefix,
             )
 
         if accelerator.is_main_process:
@@ -393,6 +395,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 renderer_subsample=cfg.training.renderer_subsample,
                 stroke_is_contrastive=stroke_is_contrastive,
                 recon_as_negatives=cfg.recon_as_negatives,
+                variable_prefix=cfg.variable_prefix,
             )
         )
 
