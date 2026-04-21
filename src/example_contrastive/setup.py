@@ -315,41 +315,58 @@ def _embed_view(
     example_learner: nn.Module,
     latents: torch.Tensor,   # (B, E, C, H, W)
     params: torch.Tensor,    # (B, E, P, 4)
-) -> torch.Tensor:           # (B, cond_dim)
-    """Embed one view (a set of examples) into a stroke program vector."""
+    return_prefix_embeddings: bool = False,
+) -> torch.Tensor:           # (B, cond_dim) or (B, E, cond_dim)
+    """Embed one view (a set of examples) into a stroke program vector.
+
+    With ``return_prefix_embeddings=True`` the output grows an E axis:
+    ``out[:, k-1]`` is the program embedding from the first ``k`` examples.
+    Used by the variable-prefix training path (Proposal 3).
+    """
     B, E = latents.shape[:2]
     img_tokens = image_embedder(latents.flatten(0, 1)).unflatten(0, (B, E))
     ex_tokens  = stroke_embedder(params.flatten(0, 1)).unflatten(0, (B, E))
-    return example_learner(img_tokens, ex_tokens)   # (B, cond_dim)
+    return example_learner(
+        img_tokens, ex_tokens,
+        return_prefix_embeddings=return_prefix_embeddings,
+    )
 
 
 def _reconstruct_cross_view(
     stroke_embedder: nn.Module,
     renderer: nn.Module,
-    cond: torch.Tensor,  # (B, cond_dim) — from the OTHER view
+    cond: torch.Tensor,  # (B, cond_dim) or (B, E, cond_dim) — from the OTHER view
     target_params: torch.Tensor,  # (B, E, P, 4) — params of the view being reconstructed
     target_latents: torch.Tensor,  # (B, E, C, H, W) — ground-truth latents to match
     subsample_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Render latents for every example in ``target_params`` using ``cond``.
 
-    Broadcasts ``cond`` across the E query examples so one (B, cond_dim) vector
-    conditions E separate renderer calls per batch element. Returns the
-    predicted and ground-truth latents both flattened to (k, C, H, W) so the
-    caller can pass them straight to F.mse_loss.
+    Two cond shapes are supported:
+
+    * ``(B, cond_dim)`` — the default.  One program vector conditions all E
+      target renderings per batch element (broadcast over the E axis).
+    * ``(B, E, cond_dim)`` — variable-prefix mode.  The k-th target
+      example is conditioned on ``cond[:, k]`` (the prefix-(k+1)
+      embedding), enforcing the "render target k from the prefix that
+      has seen k+1 examples" pairing.  Same total render count (B*E)
+      in both modes.
+
+    Returns predicted and ground-truth latents flattened to (k, C, H, W)
+    so the caller can pass them straight to F.mse_loss.
 
     If ``subsample_k`` is provided and smaller than B*E, a uniform random
     subset of size ``subsample_k`` is drawn from the flattened (B*E) axis
-    and only those rendering tasks are executed.  Gradient flow is
-    preserved: autograd correctly routes gradients back to the selected
-    slices of ``cond`` and ``target_params``; unsampled entries receive no
-    gradient contribution this step.
+    and only those rendering tasks are executed.
     """
     B, E = target_latents.shape[:2]
     total = B * E
     params_flat = target_params.flatten(0, 1)  # (B*E, P, 4)
     latents_flat = target_latents.flatten(0, 1)  # (B*E, C, H, W)
-    cond_flat = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
+    if cond.ndim == 3:
+        cond_flat = cond.flatten(0, 1)                                 # (B*E, D)
+    else:
+        cond_flat = cond.unsqueeze(1).expand(-1, E, -1).flatten(0, 1)  # (B*E, D)
 
     if subsample_k is not None and subsample_k < total:
         idx = torch.randperm(total, device=cond.device)[:subsample_k]
@@ -636,6 +653,7 @@ def train_epoch(
     profiler: "torch.profiler.profile | None" = None,
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
     recon_as_negatives: bool = False,
+    variable_prefix: bool = False,
 ) -> dict[str, float]:
     """Run one training epoch.
 
@@ -687,11 +705,16 @@ def train_epoch(
         optimizer.zero_grad()
 
         z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
-                          va_latents, va_params)
+                          va_latents, va_params,
+                          return_prefix_embeddings=variable_prefix)
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
-                          vb_latents, vb_params)
+                          vb_latents, vb_params,
+                          return_prefix_embeddings=variable_prefix)
 
         # Unidirectional cross-view reconstruction (a → b).  Uses LOCAL z's only.
+        # Under variable_prefix, z_a is (B, E, D) and _reconstruct_cross_view
+        # pairs prefix-k with target-k; otherwise z_a is (B, D) and the same
+        # embedding broadcasts over all E targets.
         B, E = vb_latents.shape[:2]
         sub_k = int(renderer_subsample * B * E) if renderer_subsample < 1.0 else None
         pred_b, gt_b = _reconstruct_cross_view(
@@ -700,13 +723,17 @@ def train_epoch(
         )
         loss_recon = F.mse_loss(pred_b, gt_b)
 
-        # Contrastive loss on globally-gathered embeddings.
+        # Contrastive stays on the full-E embedding even under variable_prefix,
+        # to isolate the intervention to the reconstruction pathway.  z[:, -1]
+        # is bit-exact to the default single-pass forward.
+        z_a_c = z_a[:, -1] if variable_prefix else z_a
+        z_b_c = z_b[:, -1] if variable_prefix else z_b
         contrastive_mask = (
             stroke_is_contrastive[stroke_idx]
             if stroke_is_contrastive is not None else None
         )
         z_a_g, z_b_g, stroke_idx_g, mask_g = _all_gather_with_grad(
-            z_a, z_b, stroke_idx, contrastive_mask,
+            z_a_c, z_b_c, stroke_idx, contrastive_mask,
         )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
@@ -755,16 +782,24 @@ def evaluate(
     loss_type: str = "supcon",
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
     recon_as_negatives: bool = False,
+    variable_prefix: bool = False,
 ) -> dict[str, float]:
     """Compute mean losses + similarity diagnostics over all batches.
 
-    Mirrors train_epoch but without any backward / optimizer step. Returns
-    a dict with the same keys.
+    Mirrors ``train_epoch`` but without any backward / optimizer step.  With
+    ``variable_prefix=True`` the returned dict additionally contains per-
+    prefix reconstruction keys ``loss_recon_k1 … loss_recon_k{E}`` alongside
+    the scalar ``loss_recon`` (which equals the mean over the per-prefix
+    values — same quantity the optimizer sees).  When the flag is off the
+    returned dict is byte-identical to the pre-Proposal-3 output.
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
 
     totals = {k: torch.zeros((), device=device) for k in _METRIC_KEYS}
+    # Per-prefix recon accumulator — lazily sized on first batch so callers
+    # don't have to pass num_examples explicitly.
+    per_k_recon: torch.Tensor | None = None
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
@@ -775,9 +810,11 @@ def evaluate(
         vb_params = vb_params.to(device, non_blocking=True)
 
         z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
-                          va_latents, va_params)
+                          va_latents, va_params,
+                          return_prefix_embeddings=variable_prefix)
         z_b = _embed_view(stroke_embedder, image_embedder, example_learner,
-                          vb_latents, vb_params)
+                          vb_latents, vb_params,
+                          return_prefix_embeddings=variable_prefix)
 
         # Unidirectional (a → b) reconstruction, matching train_epoch.
         # No subsampling in eval so loss_recon is a stable, dataset-wide
@@ -787,12 +824,24 @@ def evaluate(
         )
         loss_recon = F.mse_loss(pred_b, gt_b)
 
+        if variable_prefix:
+            B_loc, E_loc = vb_latents.shape[:2]
+            pred_be = pred_b.view(B_loc, E_loc, *pred_b.shape[1:])
+            gt_be   = gt_b.view(B_loc, E_loc, *gt_b.shape[1:])
+            # Mean over B, C, H, W — keep E axis so we can report per-prefix.
+            per_k = ((pred_be - gt_be) ** 2).mean(dim=(0, 2, 3, 4))  # (E,)
+            if per_k_recon is None:
+                per_k_recon = torch.zeros(E_loc, device=device)
+            per_k_recon += per_k
+
+        z_a_c = z_a[:, -1] if variable_prefix else z_a
+        z_b_c = z_b[:, -1] if variable_prefix else z_b
         contrastive_mask = (
             stroke_is_contrastive[stroke_idx]
             if stroke_is_contrastive is not None else None
         )
         z_a_g, z_b_g, stroke_idx_g, mask_g = _all_gather_with_grad(
-            z_a, z_b, stroke_idx, contrastive_mask,
+            z_a_c, z_b_c, stroke_idx, contrastive_mask,
         )
         loss_c, pos_sim, neg_sim = _contrastive_loss(
             z_a_g, z_b_g, stroke_idx_g, temperature, loss_type, mask_g,
@@ -808,7 +857,12 @@ def evaluate(
         totals["neg_sim"]          += neg_sim
 
     n = len(dataloader)
-    return {k: (v / n).item() for k, v in totals.items()}
+    out = {k: (v / n).item() for k, v in totals.items()}
+    if per_k_recon is not None:
+        per_k_recon = per_k_recon / n
+        for k in range(per_k_recon.shape[0]):
+            out[f"loss_recon_k{k + 1}"] = per_k_recon[k].item()
+    return out
 
 
 # ---------------------------------------------------------------------------

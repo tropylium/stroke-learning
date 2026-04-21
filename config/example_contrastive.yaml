@@ -66,6 +66,14 @@ temperature: 0.07
 # strokes are invisible to the contrastive graph entirely.
 recon_as_negatives: false
 
+# Proposal 3: variable-length example prefixes.  When true, the example
+# learner produces one embedding per prefix length k=1..num_examples, and
+# target example k is rendered from prefix-k conditioning (diagonal
+# pairing).  Contrastive stays on the full-E embedding.  Evaluate logs
+# per-prefix loss_recon_k{1..E} alongside the aggregate loss_recon.
+# When false, behaviour is byte-identical to pre-Proposal-3.
+variable_prefix: false
+
 # Weights of the two loss terms:
 #   total = lambda_contrastive * contrastive
 #         + lambda_recon       * MSE(renderer(params_b, z_a), latents_b)

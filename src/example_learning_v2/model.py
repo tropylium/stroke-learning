@@ -37,17 +37,21 @@ class ExampleLearner(nn.Module, ABC, Generic[CFG]):
     @abstractmethod
     def forward(
         self,
-        image_tokens: torch.Tensor,   # (B, num_examples, num_img_tokens, hidden_size)
+        image_tokens: torch.Tensor,  # (B, num_examples, num_img_tokens, hidden_size)
         stroke_tokens: torch.Tensor,  # (B, num_examples, num_str_tokens, hidden_size)
-    ) -> torch.Tensor:                # (B, cond_dim)
+        return_prefix_embeddings: bool = False,
+    ) -> torch.Tensor:
         """Aggregate example tokens into a stroke program embedding.
 
-        Args:
-            image_tokens:  Pre-embedded image tokens, one set per example.
-            stroke_tokens: Pre-embedded stroke param tokens, one set per example.
+        When ``return_prefix_embeddings=True``, returns one embedding per
+        prefix length ``k = 1..num_examples`` — output shape
+        ``(B, num_examples, cond_dim)``, with ``out[:, -1]`` identical to
+        the default output.  Used by the variable-prefix training path to
+        compute per-prefix reconstruction losses.  Subclasses
+        are free to raise ``NotImplementedError`` for the True branch if
+        prefix semantics don't apply.
 
-        Returns:
-            (B, cond_dim) — stroke program embedding for each batch item.
+        Default (``False``) return: ``(B, cond_dim)``.
         """
         raise NotImplementedError
 

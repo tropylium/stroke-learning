@@ -121,9 +121,18 @@ class PoolingTransformer(ExampleLearner[PoolingTransformerConfig]):
 
     def forward(
         self,
-        image_tokens: torch.Tensor,   # (B, num_examples, num_img_tokens, hidden_size)
+        image_tokens: torch.Tensor,  # (B, num_examples, num_img_tokens, hidden_size)
         stroke_tokens: torch.Tensor,  # (B, num_examples, num_str_tokens, hidden_size)
-    ) -> torch.Tensor:                # (B, cond_dim)
+        return_prefix_embeddings: bool = False,
+    ) -> torch.Tensor:
+        """Pool example pairs into a program embedding.
+
+        ``return_prefix_embeddings=False``: returns ``(B, cond_dim)``.
+        ``return_prefix_embeddings=True``: returns ``(B, E, cond_dim)``
+        where index ``k-1`` is the embedding from the first ``k`` examples.
+        Implemented as E separate forward passes over the transformer
+        stack — exact parity with the default path at ``k = E``.
+        """
         B, E, I, H = image_tokens.shape
         S = stroke_tokens.shape[2]
         dev = image_tokens.device
@@ -135,36 +144,48 @@ class PoolingTransformer(ExampleLearner[PoolingTransformerConfig]):
                 f"(from config.num_examples) but received {E}."
             )
 
-        # ---- Pair-index embedding ----------------------------------------
-        # pair_emb: (E, H) → broadcast over (B, E, tokens, H)
+        # Positional + type embeddings are applied BEFORE any prefix slice
+        # so that prefix-k's first k tokens use pair_embed[0..k-1] — i.e.
+        # the same positions they'd receive in a full-E pass.
         pair_idx = torch.arange(E, device=dev)
         pair_emb = self.pair_embed(pair_idx)             # (E, H)
         image_tokens = image_tokens + pair_emb[None, :, None, :]
         stroke_tokens = stroke_tokens + pair_emb[None, :, None, :]
 
-        # ---- Token-type embedding ----------------------------------------
-        img_type_emb = self.type_embed(
-            torch.tensor(_IMAGE_TYPE, device=dev)
-        )                                                # (H,)
-        str_type_emb = self.type_embed(
-            torch.tensor(_STROKE_TYPE, device=dev)
-        )                                                # (H,)
+        img_type_emb = self.type_embed(torch.tensor(_IMAGE_TYPE, device=dev))  # (H,)
+        str_type_emb = self.type_embed(torch.tensor(_STROKE_TYPE, device=dev))  # (H,)
         image_tokens = image_tokens + img_type_emb
         stroke_tokens = stroke_tokens + str_type_emb
 
-        # ---- Flatten: image first then stroke, grouped by pair -----------
-        # (B, E, I, H) cat (B, E, S, H) → (B, E, I+S, H) → (B, E*(I+S), H)
-        x = torch.cat([image_tokens, stroke_tokens], dim=2)   # (B, E, I+S, H)
-        x = x.reshape(B, E * (I + S), H)
+        if not return_prefix_embeddings:
+            return self._pool_prefix(image_tokens, stroke_tokens, k=E)
 
-        # ---- Prepend CLS token -------------------------------------------
-        cls = self.cls_token.expand(B, -1, -1)          # (B, 1, H)
-        x = torch.cat([cls, x], dim=1)                  # (B, 1 + E*(I+S), H)
+        outs = [
+            self._pool_prefix(image_tokens, stroke_tokens, k=k) for k in range(1, E + 1)
+        ]
+        return torch.stack(outs, dim=1)  # (B, E, cond_dim)
 
-        # ---- Transformer -------------------------------------------------
+    def _pool_prefix(
+        self,
+        image_tokens: torch.Tensor,  # (B, E, I, H) — already with pair/type emb
+        stroke_tokens: torch.Tensor,  # (B, E, S, H) — already with pair/type emb
+        k: int,
+    ) -> torch.Tensor:  # (B, cond_dim)
+        """Pool the first ``k`` examples into a program embedding.
+
+        At ``k == E`` this is identical to the original single-pass forward.
+        """
+        B, _, I, H = image_tokens.shape
+        S = stroke_tokens.shape[2]
+
+        x = torch.cat([image_tokens[:, :k], stroke_tokens[:, :k]], dim=2)
+        x = x.reshape(B, k * (I + S), H)
+
+        cls = self.cls_token.expand(B, -1, -1)  # (B, 1, H)
+        x = torch.cat([cls, x], dim=1)  # (B, 1 + k*(I+S), H)
+
         for block in self.blocks:
             x = block(x)
 
-        # ---- CLS output → program embedding ------------------------------
-        cls_out = self.norm(x[:, 0])                    # (B, H)
-        return self.proj(cls_out)                        # (B, cond_dim)
+        cls_out = self.norm(x[:, 0])  # (B, H)
+        return self.proj(cls_out)  # (B, cond_dim)
