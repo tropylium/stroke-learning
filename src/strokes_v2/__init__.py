@@ -1,4 +1,6 @@
 from . import augments, image_embedders, stroke_embedders
+from .pipeline import FixedStage, PipelineSpec, VariantState, sample_variant_state
+from .variant_dataset import VariantDataset, VariantDatasetConfig
 from .image_embedder import (
     ImageEmbedder,
     build_image_embedder,
@@ -76,4 +78,10 @@ __all__ = [
     "vae_encode_rgba",
     "vae_decode",
     "load_autoencoder",
+    "FixedStage",
+    "PipelineSpec",
+    "VariantState",
+    "sample_variant_state",
+    "VariantDataset",
+    "VariantDatasetConfig",
 ]

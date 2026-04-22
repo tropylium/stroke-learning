@@ -31,6 +31,8 @@ data
 data/
 /strokes
 /strokes/
+/variants
+/variants/
 
 # Experiments
 /config/experiment

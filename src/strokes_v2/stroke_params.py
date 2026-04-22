@@ -23,6 +23,17 @@ class StrokeParameter(ABC):
         """Reconstruct from a (4,) row produced by to_tensor()."""
         raise NotImplementedError
 
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "StrokeParameter":
+        """Construct from a tuple of floats for exact-value pinning.
+
+        Subclasses must override this. The default raises to give a clear error
+        when an unsupported type is used in a ``fixed(slot=value)`` expression.
+        """
+        raise NotImplementedError(
+            f"{cls.__name__} does not support exact-value pinning via from_values()."
+        )
+
     @abstractmethod
     def __str__(self) -> str:
         raise NotImplementedError
@@ -78,6 +89,12 @@ class Position(StrokeParameter):
     def from_tensor_row(cls, row: torch.Tensor) -> "Position":
         return cls(x=row[1].item(), y=row[2].item())
 
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "Position":
+        if len(values) != 2:
+            raise ValueError(f"Position requires 2 values (x, y), got {len(values)}.")
+        return cls(x=values[0], y=values[1])
+
     def scale(self, canvas_size: float) -> tuple[float, float]:
         return self.x * canvas_size, self.y * canvas_size
 
@@ -110,6 +127,12 @@ class Color(StrokeParameter):
     def from_tensor_row(cls, row: torch.Tensor) -> "Color":
         return cls(r=row[1].item(), g=row[2].item(), b=row[3].item())
 
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "Color":
+        if len(values) != 3:
+            raise ValueError(f"Color requires 3 values (r, g, b), got {len(values)}.")
+        return cls(r=values[0], g=values[1], b=values[2])
+
     def to_rgb_hex(self) -> str:
         return f"rgb({int(256*self.r)}, {int(256*self.g)}, {int(256*self.b)})"
 
@@ -139,6 +162,12 @@ class Length(StrokeParameter):
     @classmethod
     def from_tensor_row(cls, row: torch.Tensor) -> "Length":
         return cls(value=row[1].item())
+
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "Length":
+        if len(values) != 1:
+            raise ValueError(f"Length requires 1 value, got {len(values)}.")
+        return cls(value=values[0])
 
     def scale(self, canvas_size: float) -> float:
         return self.value * canvas_size
@@ -211,6 +240,12 @@ class Angle(StrokeParameter):
     def from_tensor_row(cls, row: torch.Tensor) -> "Angle":
         return cls(value=row[1].item())
 
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "Angle":
+        if len(values) != 1:
+            raise ValueError(f"Angle requires 1 value, got {len(values)}.")
+        return cls(value=values[0])
+
     def __str__(self) -> str:
         return f"Angle(value={self.value:.2f})"
 
@@ -240,6 +275,12 @@ class Special(StrokeParameter):
     @classmethod
     def from_tensor_row(cls, row: torch.Tensor) -> "Special":
         return cls(value=row[1].item())
+
+    @classmethod
+    def from_values(cls, values: tuple[float, ...]) -> "Special":
+        if len(values) != 1:
+            raise ValueError(f"Special requires 1 value, got {len(values)}.")
+        return cls(value=values[0])
 
     def __str__(self) -> str:
         return f"Special(value={self.value:.2f})"
