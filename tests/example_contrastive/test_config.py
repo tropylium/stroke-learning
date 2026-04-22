@@ -91,7 +91,7 @@ class TestWeightEdgeCases:
             _make(strokes=[{"name": "a", "weight": 0}, {"name": "b", "weight": 0}])
 
     def test_empty_strokes_rejected(self):
-        with pytest.raises(ValueError, match="At least one stroke"):
+        with pytest.raises(ValueError, match="At least one entry"):
             _make(strokes=[])
 
 
@@ -113,7 +113,7 @@ class TestReconOnly:
     def test_fewer_than_two_contrastive_strokes_rejected(self):
         # Only one stroke remains after masking recon_only — contrastive
         # loss would be degenerate, so config construction fails.
-        with pytest.raises(ValueError, match="at least 2 strokes"):
+        with pytest.raises(ValueError, match="at least 2 contrastive sources"):
             _make(
                 strokes=["a", {"name": "b", "recon_only": True}],
                 lambda_contrastive=1.0,

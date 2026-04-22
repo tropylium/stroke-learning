@@ -22,6 +22,21 @@ class StrokeEntry(BaseModel):
     recon_only: bool = False
 
 
+class VariantEntry(BaseModel):
+    """Per-variant-dataset metadata in ``variants``.
+
+    ``name`` is the pipeline spec string (e.g. ``circle+fixed(radius)``),
+    which also serves as the directory name under ``variants/``.
+    YAML accepts either the dict form (``{name: circle+fixed(radius), weight: 2}``)
+    or the string shorthand (``circle+fixed(radius)``).
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: str
+    weight: float = Field(default=1.0, ge=0.0)
+
+
 def _derive_weights(weights: list[float], field: str) -> list[float]:
     """Normalise per-stroke weights to sum to 1; return [] if all equal.
 
@@ -114,6 +129,10 @@ class ContrastiveConfig(BaseModel):
     # ``stroke_dataset_dirs`` / ``stroke_weights`` are derived read-only
     # properties (see below).
     strokes: list[StrokeEntry] = []
+
+    # Variant dataset catalogue. Each entry is a VariantEntry; string
+    # shorthand ``- circle+fixed(radius)`` is accepted.
+    variants: list[VariantEntry] = []
 
     # Optional unseen-stroke evaluation set — same schema as ``strokes``.
     unseen_strokes: list[StrokeEntry] = []
@@ -220,12 +239,20 @@ class ContrastiveConfig(BaseModel):
         return [f"strokes/{s.name}" for s in self.strokes]
 
     @property
+    def variant_dataset_dirs(self) -> list[str]:
+        return [f"variants/{v.name}" for v in self.variants]
+
+    @property
     def unseen_stroke_dataset_dirs(self) -> list[str]:
         return [f"strokes/{s.name}" for s in self.unseen_strokes]
 
     @property
     def stroke_weights(self) -> list[float]:
         return _derive_weights([s.weight for s in self.strokes], "strokes")
+
+    @property
+    def variant_weights(self) -> list[float]:
+        return _derive_weights([v.weight for v in self.variants], "variants")
 
     @property
     def unseen_stroke_weights(self) -> list[float]:
@@ -237,6 +264,14 @@ class ContrastiveConfig(BaseModel):
     def stroke_is_contrastive(self) -> list[bool]:
         """Per-stroke mask: True = included in the contrastive loss."""
         return [not s.recon_only for s in self.strokes]
+
+    @property
+    def all_dataset_weights(self) -> list[float]:
+        """Combined weights for strokes + variants in order."""
+        return _derive_weights(
+            [s.weight for s in self.strokes] + [v.weight for v in self.variants],
+            "strokes+variants",
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -253,6 +288,7 @@ class ContrastiveConfig(BaseModel):
         for strokes_key, ratio_key in (
             ("strokes", "strokes_ratio"),
             ("unseen_strokes", "unseen_strokes_ratio"),
+            ("variants", None),
         ):
             raw = data.get(strokes_key) or []
             entries: list[dict] = []
@@ -262,44 +298,45 @@ class ContrastiveConfig(BaseModel):
                 elif isinstance(item, dict):
                     entries.append(dict(item))
                 else:
-                    # Already a StrokeEntry (e.g. programmatic construction).
                     entries.append(item)
-            ratio = data.get(ratio_key) or []
-            if ratio:
-                if len(ratio) != len(entries):
-                    raise ValueError(
-                        f"{ratio_key} has {len(ratio)} entries but "
-                        f"{strokes_key} has {len(entries)}."
-                    )
-                for entry, w in zip(entries, ratio):
-                    if not isinstance(entry, dict):
-                        continue
-                    if "weight" in entry:
+            if ratio_key is not None:
+                ratio = data.get(ratio_key) or []
+                if ratio:
+                    if len(ratio) != len(entries):
                         raise ValueError(
-                            f"Stroke {entry.get('name')!r} has both an inline "
-                            f"weight={entry['weight']} and a {ratio_key} "
-                            f"entry of {w}; remove one."
+                            f"{ratio_key} has {len(ratio)} entries but "
+                            f"{strokes_key} has {len(entries)}."
                         )
-                    entry["weight"] = w
+                    for entry, w in zip(entries, ratio):
+                        if not isinstance(entry, dict):
+                            continue
+                        if "weight" in entry:
+                            raise ValueError(
+                                f"Stroke {entry.get('name')!r} has both an inline "
+                                f"weight={entry['weight']} and a {ratio_key} "
+                                f"entry of {w}; remove one."
+                            )
+                        entry["weight"] = w
             data[strokes_key] = entries
         return data
 
     @model_validator(mode="after")
     def _validate(self):
-        if not self.strokes:
-            raise ValueError("At least one stroke must be specified via 'strokes'.")
+        if not self.strokes and not self.variants:
+            raise ValueError("At least one entry must be specified via 'strokes' or 'variants'.")
         # Eagerly trip the zero-sum / all-zero-weight checks at load time.
         _ = self.stroke_weights
         _ = self.unseen_stroke_weights
-        # The contrastive loss needs at least two non-recon-only stroke types
-        # for meaningful within-batch negatives — fail fast rather than silently
-        # produce a degenerate zero loss at train time.
-        if self.lambda_contrastive > 0 and sum(self.stroke_is_contrastive) < 2:
+        # The contrastive loss needs at least two contrastive sources
+        # (non-recon-only strokes + all variants) for meaningful within-batch
+        # negatives — fail fast rather than silently produce a degenerate loss.
+        n_contrastive = sum(self.stroke_is_contrastive) + len(self.variants)
+        if self.lambda_contrastive > 0 and n_contrastive < 2:
             raise ValueError(
-                "Contrastive loss requires at least 2 strokes with "
-                "recon_only=False; got "
-                f"{sum(self.stroke_is_contrastive)}.  Either set "
-                "lambda_contrastive=0 or un-mark strokes as recon_only."
+                "Contrastive loss requires at least 2 contrastive sources "
+                "(non-recon-only strokes + variant datasets); got "
+                f"{n_contrastive}.  Either set lambda_contrastive=0, add more "
+                "sources, or un-mark strokes as recon_only."
             )
 
         if self.num_examples < 1:
