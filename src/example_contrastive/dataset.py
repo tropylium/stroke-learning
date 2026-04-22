@@ -1,16 +1,19 @@
 """
 Dataset for the contrastive example-learning pre-training task.
 
-Each data point consists of two independent *views* of the same stroke type:
-  - view_a: num_examples (latent, params) pairs sampled from stroke dataset k
-  - view_b: another num_examples pairs from the same dataset k, non-overlapping
-             with view_a
+Each data point is two independent *views* of the same *variant*:
+  - view_a: ``num_examples`` (latent, params) pairs from variant v of dataset k
+  - view_b: another ``num_examples`` pairs from the same variant, non-overlapping
 
-The stroke type index is returned as a label so that the NT-Xent loss can treat
-items with the same index as positives and all others as negatives.
+The contrastive group id uniquely identifies a (dataset, variant) pair so that
+NT-Xent / SupCon treats same-variant items as positives.
 
-Augments are applied identically to both views — the only source of variation
-between them is which underlying stroke instances are sampled.
+Range semantics (``stroke_ranges``) depend on the underlying dataset:
+  - ``num_variants > 1``: range restricts which variant indices can be drawn;
+    all ``examples_per_variant`` within a drawn variant remain in-pool.
+  - ``num_variants == 1``: range restricts which example indices within the
+    single variant can be drawn.  Needed because 1-variant pipelines (e.g. a
+    plain stroke with no ``fixed(...)`` stage) have no variant axis to split.
 """
 
 import logging
@@ -21,64 +24,44 @@ from torch.utils.data import Dataset
 
 import src.strokes_v2.augments  # noqa: F401 — registers all augments (Pad, Permute, …)
 from src.strokes_v2.augment import build_augment
-from src.strokes_v2.stroke_dataset import StrokeDataset
 from src.strokes_v2.variant_dataset import VariantDataset
-
-AnyDataset = StrokeDataset | VariantDataset
 
 
 class ContrastiveDatasetConfig(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
-    stroke_datasets: list[AnyDataset]
+    variant_datasets: list[VariantDataset]
     num_examples: int
     max_num_params: int
     length: int
     seed: int
 
     # Augmentation pipeline applied to stroke param tensors in order.
-    # Each entry is a plain dict matching a registered AugmentConfig
-    # (e.g. {"type": "pad", "max_length": 4} or {"type": "permute", "length": 4}).
     augments: list[dict] = []
 
-    # Per-dataset index ranges: stroke_ranges[i] = (start, end) restricts
-    # which indices dataset i may sample from.
-    #   StrokeDataset  — restricts flat example indices [start, end)
-    #   VariantDataset — restricts variant indices [start, end)
-    # Use this to wall off train and test pools. None means use the full dataset.
+    # Per-dataset index range ``(start, end)``.  Axis depends on ``num_variants``
+    # (see module docstring); ``None`` means the whole dataset is in-scope.
     stroke_ranges: list[tuple[int, int]] | None = None
 
-    # Normalised sampling weights, one per dataset. Must sum to 1.
-    # If None, all datasets are sampled uniformly.
+    # Normalised sampling weights, one per dataset.  ``None`` == uniform.
     stroke_weights: list[float] | None = None
 
-    # When True, allow constructing the dataset with a single entry.
-    # Training requires >= 2 entries (NT-Xent / SupCon needs within-batch
-    # negatives), but eval-only uses — e.g. an unseen-stroke evaluation
-    # dataset used purely for cross-pool metrics against a separate training
-    # pool — can tolerate a single entry since the within-batch negatives are
-    # not used in isolation.  Defaults to False to keep training safe.
+    # Allow eval-only construction with a single dataset entry.  Training
+    # requires >= 2 contrastive groups total (sum of num_variants) for
+    # within-batch negatives; this flag skips that check.
     allow_single_type: bool = False
 
     @model_validator(mode="after")
     def _validate(self):
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
-        min_types = 1 if self.allow_single_type else 2
-        if len(self.stroke_datasets) < min_types:
-            raise ValueError(
-                f"ContrastiveDataset requires at least {min_types} dataset(s); "
-                f"got {len(self.stroke_datasets)}. "
-                "For training, >= 2 are needed so NT-Xent/SupCon has "
-                "meaningful within-batch negatives; pass allow_single_type=True "
-                "for eval-only datasets that don't use within-batch negatives "
-                "in isolation."
-            )
+        if not self.variant_datasets:
+            raise ValueError("variant_datasets must be non-empty.")
         if self.stroke_ranges is not None:
-            if len(self.stroke_ranges) != len(self.stroke_datasets):
+            if len(self.stroke_ranges) != len(self.variant_datasets):
                 raise ValueError(
                     f"stroke_ranges length ({len(self.stroke_ranges)}) must match "
-                    f"stroke_datasets length ({len(self.stroke_datasets)})."
+                    f"variant_datasets length ({len(self.variant_datasets)})."
                 )
             for i, (start, end) in enumerate(self.stroke_ranges):
                 if start < 0 or end <= start:
@@ -87,40 +70,34 @@ class ContrastiveDatasetConfig(BaseModel):
                         f"require 0 <= start < end."
                     )
         if self.stroke_weights is not None:
-            if len(self.stroke_weights) != len(self.stroke_datasets):
+            if len(self.stroke_weights) != len(self.variant_datasets):
                 raise ValueError(
                     f"stroke_weights length ({len(self.stroke_weights)}) must match "
-                    f"stroke_datasets length ({len(self.stroke_datasets)})."
+                    f"variant_datasets length ({len(self.variant_datasets)})."
                 )
             if any(w < 0 for w in self.stroke_weights):
                 raise ValueError("stroke_weights must all be non-negative.")
         return self
 
 
+def _entry_is_variant_axis(ds: VariantDataset) -> bool:
+    """True iff dataset ``ds`` uses variant-axis splitting (K > 1)."""
+    return ds.config.num_variants > 1
+
+
 class ContrastiveDataset(Dataset):
     """Contrastive pre-training dataset backed by VAE latents.
 
-    Wraps two or more v2 StrokeDatasets (all loaded with latents). Each data
-    point randomly picks one stroke dataset, then samples 2 * num_examples
-    *distinct* indices from it, splitting them into two non-overlapping views.
-    Stroke param tensors are passed through the configured augment pipeline
-    so that all items in a DataLoader batch collate cleanly.
+    Each item:
+      1. picks a dataset (weighted or uniform),
+      2. picks a variant from that dataset (or variant 0 for K==1 datasets),
+      3. draws ``2 * num_examples`` distinct examples from the variant's pool,
+      4. splits them into view A and view B.
 
-    The contrastive label (stroke_idx) identifies which stroke type was chosen.
-    Within a batch, two items with the same stroke_idx form a positive pair;
-    all other pairs are negatives for the NT-Xent loss.
-
-    Returns:
-        stroke_idx:       int — index into config.stroke_datasets
-        view_a_latents:   (num_examples, C, H, W)  — VAE latents, view A
-        view_a_params:    (num_examples, max_num_params, 4)  after augments
-        view_b_latents:   (num_examples, C, H, W)  — VAE latents, view B
-        view_b_params:    (num_examples, max_num_params, 4)  after augments
-
-    RNG is seeded per (index, epoch) for full reproducibility.
-    Per-item augments are rebuilt at the start of each epoch (via update_epoch)
-    so that random augments draw fresh decisions every epoch, preventing the
-    model from memorising a fixed augmentation pattern.
+    The returned ``group_id`` is a globally-unique label per (dataset, variant),
+    so SupCon/NT-Xent can treat same-variant items across the batch as
+    positives.  Ids are packed contiguously: dataset 0's variants occupy
+    ``[0, K0)``, dataset 1's occupy ``[K0, K0+K1)``, etc.
     """
 
     def __init__(
@@ -138,61 +115,54 @@ class ContrastiveDataset(Dataset):
             else (config.seed + seed_hash * 2026) & 0xFFFFFFFF
         )
 
-        for i, ds in enumerate(config.stroke_datasets):
-            if not ds.has_latents:
-                name = _ds_name(ds)
-                raise ValueError(
-                    f"stroke_datasets[{i}] ({name}) "
-                    f"has no latents loaded. Load with mode='latents' or mode='all'."
-                )
-
-        for i, ds in enumerate(config.stroke_datasets):
-            if isinstance(ds, StrokeDataset):
-                actual = ds.num_params
-                if actual > config.max_num_params:
-                    raise ValueError(
-                        f"stroke_datasets[{i}] ({_ds_name(ds)}) "
-                        f"has num_params={actual} which exceeds "
-                        f"max_num_params={config.max_num_params}."
-                    )
-
-        # Verify each dataset has a large enough pool for 2 * num_examples samples.
-        # StrokeDataset: pool = example count (or range size).
-        # VariantDataset: pool = examples_per_variant (drawn from one variant at a time).
+        # Per-entry sanity checks.
         needed = 2 * config.num_examples
-        for i, ds in enumerate(config.stroke_datasets):
-            if isinstance(ds, VariantDataset):
-                pool = ds.config.examples_per_variant
-            elif config.stroke_ranges is not None:
-                pool = config.stroke_ranges[i][1] - config.stroke_ranges[i][0]
-            else:
-                pool = len(ds)
-            if pool < needed:
+        for i, ds in enumerate(config.variant_datasets):
+            if not ds.has_latents:
                 raise ValueError(
-                    f"stroke_datasets[{i}] ({_ds_name(ds)}) "
-                    f"has pool size {pool} which is less than 2 * num_examples = {needed}. "
-                    f"Reduce num_examples or increase the dataset / pool size."
+                    f"variant_datasets[{i}] ({_ds_name(ds)}) has no latents loaded. "
+                    f"Load with mode='latents' or mode='all'."
+                )
+            if ds.num_params > config.max_num_params:
+                raise ValueError(
+                    f"variant_datasets[{i}] ({_ds_name(ds)}) has num_params="
+                    f"{ds.num_params} which exceeds max_num_params={config.max_num_params}."
+                )
+            pool = self._entry_pool_size(i)
+            if pool < needed:
+                axis = "variants" if _entry_is_variant_axis(ds) else "examples"
+                raise ValueError(
+                    f"variant_datasets[{i}] ({_ds_name(ds)}) has in-scope pool size "
+                    f"{pool} ({axis}-axis) which is less than 2 * num_examples = {needed}. "
+                    f"Reduce num_examples or grow the dataset / range."
                 )
 
-        # For VariantDataset entries, each variant is its own positive group,
-        # so labels must be unique per variant. Precompute per-entry offsets so
-        # group_id = _label_offset[i] + variant_idx (for VariantDataset entries)
-        # or group_id = i                           (for StrokeDataset entries).
-        # StrokeDataset entries occupy indices [0, N_stroke); VariantDataset
-        # entries are stacked after.
-        n_stroke = sum(1 for ds in config.stroke_datasets if isinstance(ds, StrokeDataset))
+        # Global contrastive-group id offsets.  Each (dataset, variant) gets
+        # its own unique id.  For K==1 pipelines the whole dataset collapses
+        # to one id, matching the old "stroke type == one group" semantics.
         self._label_offsets: list[int] = []
-        offset = n_stroke
-        for ds in config.stroke_datasets:
-            self._label_offsets.append(offset if isinstance(ds, VariantDataset) else 0)
-            if isinstance(ds, VariantDataset):
-                offset += ds.config.num_variants
+        offset = 0
+        for ds in config.variant_datasets:
+            self._label_offsets.append(offset)
+            offset += ds.config.num_variants
+        self._num_groups = offset
 
-        # Pre-build weight tensor for stroke type sampling.
+        min_groups = 1 if config.allow_single_type else 2
+        if self._num_groups < min_groups:
+            raise ValueError(
+                f"ContrastiveDataset requires at least {min_groups} contrastive "
+                f"group(s) (sum of num_variants across datasets); got "
+                f"{self._num_groups}.  For training, >= 2 is needed so "
+                f"NT-Xent/SupCon has meaningful within-batch negatives; pass "
+                f"allow_single_type=True for eval-only datasets."
+            )
+
         if config.stroke_weights is not None:
             self._stroke_weights = torch.tensor(config.stroke_weights, dtype=torch.float32)
         else:
-            self._stroke_weights = torch.ones(len(config.stroke_datasets), dtype=torch.float32)
+            self._stroke_weights = torch.ones(
+                len(config.variant_datasets), dtype=torch.float32,
+            )
 
         self._augments = self._build_augments(epoch)
 
@@ -204,19 +174,71 @@ class ContrastiveDataset(Dataset):
         logger.info(
             f"ContrastiveDataset ready: {config.length} data points, "
             f"{config.num_examples} examples per view (2 views), "
-            f"{len(config.stroke_datasets)} stroke type(s), "
+            f"{len(config.variant_datasets)} dataset(s), "
+            f"{self._num_groups} contrastive group(s), "
             f"weights={weights_str}, "
             f"max_num_params={config.max_num_params}, "
             f"augments={aug_names}"
         )
+
+    # ------------------------------------------------------------------ #
+    # Helpers                                                             #
+    # ------------------------------------------------------------------ #
+
+    def decode_group_id(self, group_id: int) -> tuple[int, int]:
+        """Map a packed contrastive group id to ``(entry_idx, variant_idx)``.
+
+        Inverse of the ``_label_offsets[entry_idx] + variant_idx`` encoding
+        used by ``__getitem__``.
+        """
+        if group_id < 0 or group_id >= self._num_groups:
+            raise ValueError(
+                f"group_id {group_id} out of range [0, {self._num_groups})"
+            )
+        # Linear scan over _label_offsets; O(#datasets) is fine since the
+        # dataset list is tiny (typically <= 20).
+        for entry_idx in range(len(self._label_offsets) - 1, -1, -1):
+            off = self._label_offsets[entry_idx]
+            if group_id >= off:
+                return entry_idx, group_id - off
+        # Unreachable (guarded above), but keeps type-checkers happy.
+        raise RuntimeError("unreachable")
+
+    def group_label(self, group_id: int) -> str:
+        """Human-readable label for a contrastive group.
+
+        ``"pipeline_spec"`` for single-variant entries; ``"pipeline_spec v=N"``
+        for multi-variant entries, where N is the variant index within the
+        dataset.
+        """
+        entry_idx, variant_idx = self.decode_group_id(group_id)
+        ds = self.config.variant_datasets[entry_idx]
+        spec = ds.config.pipeline_spec
+        return spec if ds.config.num_variants == 1 else f"{spec} v={variant_idx}"
+
+    def _entry_pool_size(self, entry_idx: int) -> int:
+        """In-scope pool size for the sanity check on entry ``entry_idx``.
+
+        For K>1 this is "#variants in range" (each variant then yields E
+        examples, of which 2*num_examples are drawn).  For K==1 this is
+        "#examples in range" within the single variant.
+        """
+        ds = self.config.variant_datasets[entry_idx]
+        K = ds.config.num_variants
+        E = ds.config.examples_per_variant
+        rng = self.config.stroke_ranges
+        if K > 1:
+            return E  # every sampled variant has the full E examples available
+        if rng is not None:
+            return rng[entry_idx][1] - rng[entry_idx][0]
+        return E
 
     def _build_augments(self, epoch: int) -> list[list]:
         """Build one augment instance per (item, augment-slot) for the given epoch.
 
         Both views share the same augment instances for a given item index so
         that any random decisions (e.g. which slot to permute) are consistent
-        across views. This means the *type* of augmentation is the same for
-        both views, while the stroke *instances* still differ.
+        across views.
         """
         return [
             [
@@ -240,9 +262,48 @@ class ContrastiveDataset(Dataset):
     def update_epoch(self, epoch: int) -> None:
         self.epoch = epoch
 
-    def sample_by_stroke_idx(
+    def _draw_variant_and_pool(
         self,
-        stroke_idx: int,
+        entry_idx: int,
+        rng: torch.Generator,
+        n_draw: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+        """Pick a variant from entry ``entry_idx`` and a permutation of its pool.
+
+        Returns ``(pool_params, pool_latents, variant_idx, perm)`` where
+        ``perm`` is a ``(n_draw,)`` index tensor into the variant's example
+        pool.  Handles the K>1 (variant-axis range) and K==1 (example-axis
+        range) cases uniformly.
+        """
+        ds = self.config.variant_datasets[entry_idx]
+        K = ds.config.num_variants
+        rng_cfg = self.config.stroke_ranges
+
+        if K > 1:
+            if rng_cfg is not None:
+                start, end = rng_cfg[entry_idx]
+            else:
+                start, end = 0, K
+            variant_idx = int(
+                torch.randint(start, end, (1,), generator=rng).item()
+            )
+            pool_params, pool_latents = ds[variant_idx]   # (E, P, 4), (E, C, H, W)
+            perm = torch.randperm(pool_params.shape[0], generator=rng)[:n_draw]
+        else:
+            variant_idx = 0
+            pool_params, pool_latents = ds[0]
+            E = pool_params.shape[0]
+            if rng_cfg is not None:
+                start, end = rng_cfg[entry_idx]
+            else:
+                start, end = 0, E
+            perm = torch.randperm(end - start, generator=rng)[:n_draw] + start
+
+        return pool_params, pool_latents, variant_idx, perm
+
+    def sample_by_entry_idx(
+        self,
+        entry_idx: int,
         seed: int | None = None,
         vis_batch_size: int = 0,
     ) -> tuple[
@@ -250,22 +311,11 @@ class ContrastiveDataset(Dataset):
         torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor,
     ]:
-        """Sample one (view_a, view_b, vis) triple from a specific stroke type.
+        """Sample one (view_a, view_b, vis) triple from dataset ``entry_idx``.
 
-        The first two pools (view A/B, each of size ``num_examples``) are what
-        the example learner consumes to build its conditioning embedding.  The
-        optional third pool (``vis_batch_size`` strokes, defaulting to empty)
-        is intended purely for visualisation — e.g. a reconstruction grid that
-        should be decoupled from ``num_examples`` — and is drawn without
-        replacement alongside view A/B so no stroke instance is shared across
-        the three pools.  The same per-item augment pipeline is applied to all
-        three.
-
-        Args:
-            stroke_idx:     Index into ``config.stroke_datasets``.
-            seed:           Optional RNG seed; defaults to ``config.seed + stroke_idx``.
-            vis_batch_size: Number of additional strokes to sample for the
-                            visualisation pool.  Set to 0 to skip.
+        For K>1 datasets, a single variant is drawn and all three pools share
+        it — so the evaluation view is a "slice" of that one variant.  For
+        K==1 datasets, the range is applied on the example axis.
 
         Returns:
             view_a_latents: (num_examples, C, H, W)
@@ -276,61 +326,30 @@ class ContrastiveDataset(Dataset):
             vis_params:     (vis_batch_size, max_num_params, 4)
         """
         if seed is None:
-            seed = (self.effective_seed + stroke_idx) & 0xFFFFFFFF
+            seed = (self.effective_seed + entry_idx) & 0xFFFFFFFF
         rng = torch.Generator(device="cpu").manual_seed(seed)
 
-        ds = self.config.stroke_datasets[stroke_idx]
         ne = self.config.num_examples
-        n  = 2 * ne + vis_batch_size
+        n = 2 * ne + vis_batch_size
 
-        if isinstance(ds, VariantDataset):
-            if self.config.stroke_ranges is not None:
-                start, end = self.config.stroke_ranges[stroke_idx]
-                variant_idx = int(torch.randint(start, end, (1,), generator=rng).item())
-            else:
-                variant_idx = int(torch.randint(0, ds.config.num_variants, (1,), generator=rng).item())
-            pool_params, pool_latents = ds[variant_idx]
-            pool_size = pool_params.shape[0]
-            if pool_size < n:
-                raise ValueError(
-                    f"sample_by_stroke_idx: stroke_datasets[{stroke_idx}] "
-                    f"({_ds_name(ds)}) examples_per_variant={pool_size} "
-                    f"< 2 * num_examples + vis_batch_size = {n}."
-                )
-            perm = torch.randperm(pool_size, generator=rng)[:n]
-            view_a_latents = pool_latents[perm[:ne]]
-            view_b_latents = pool_latents[perm[ne:2 * ne]]
-            view_a_params  = pool_params[perm[:ne]]
-            view_b_params  = pool_params[perm[ne:2 * ne]]
-            vis_latents    = pool_latents[perm[2 * ne:]]
-            vis_params     = pool_params[perm[2 * ne:]]
-        else:
-            if self.config.stroke_ranges is not None:
-                start, end = self.config.stroke_ranges[stroke_idx]
-                pool_size = end - start
-                if pool_size < n:
-                    raise ValueError(
-                        f"sample_by_stroke_idx: stroke_datasets[{stroke_idx}] "
-                        f"({_ds_name(ds)}) pool size {pool_size} "
-                        f"< 2 * num_examples + vis_batch_size = {n}."
-                    )
-                perm = torch.randperm(pool_size, generator=rng)[:n] + start
-            else:
-                if len(ds) < n:
-                    raise ValueError(
-                        f"sample_by_stroke_idx: stroke_datasets[{stroke_idx}] "
-                        f"({_ds_name(ds)}) size {len(ds)} "
-                        f"< 2 * num_examples + vis_batch_size = {n}."
-                    )
-                perm = torch.randperm(len(ds), generator=rng)[:n]
-            view_a_latents = ds.latent_tensors[perm[:ne]]
-            view_b_latents = ds.latent_tensors[perm[ne:2 * ne]]
-            view_a_params  = ds.stroke_param_tensors[perm[:ne]]
-            view_b_params  = ds.stroke_param_tensors[perm[ne:2 * ne]]
-            vis_latents    = ds.latent_tensors[perm[2 * ne:]]
-            vis_params     = ds.stroke_param_tensors[perm[2 * ne:]]
+        pool_params, pool_latents, _, perm = self._draw_variant_and_pool(
+            entry_idx, rng, n_draw=n,
+        )
+        if perm.shape[0] < n:
+            ds = self.config.variant_datasets[entry_idx]
+            raise ValueError(
+                f"sample_by_entry_idx: variant_datasets[{entry_idx}] "
+                f"({_ds_name(ds)}) in-scope pool size {perm.shape[0]} "
+                f"< 2 * num_examples + vis_batch_size = {n}."
+            )
 
-        # Apply the same augments used by __getitem__ for item index 0.
+        view_a_latents = pool_latents[perm[:ne]]
+        view_b_latents = pool_latents[perm[ne:2 * ne]]
+        view_a_params  = pool_params[perm[:ne]]
+        view_b_params  = pool_params[perm[ne:2 * ne]]
+        vis_latents    = pool_latents[perm[2 * ne:]]
+        vis_params     = pool_params[perm[2 * ne:]]
+
         for aug in self._augments[0]:
             view_a_params = aug.tensor_forward(view_a_params)
             view_b_params = aug.tensor_forward(view_b_params)
@@ -349,7 +368,7 @@ class ContrastiveDataset(Dataset):
     def __getitem__(self, index: int):
         """
         Returns:
-            stroke_idx:     int
+            group_id:       int
             view_a_latents: (num_examples, C, H, W)
             view_a_params:  (num_examples, max_num_params, 4)
             view_b_latents: (num_examples, C, H, W)
@@ -359,52 +378,24 @@ class ContrastiveDataset(Dataset):
             self.effective_seed + index + self.epoch * self.config.length
         )
 
-        # Pick a dataset entry for this sample (weighted or uniform).
         entry_idx = int(
             torch.multinomial(self._stroke_weights, 1, generator=rng).item()
         )
-        ds = self.config.stroke_datasets[entry_idx]
 
         ne = self.config.num_examples
-        n = 2 * ne
-
-        if isinstance(ds, VariantDataset):
-            # Sample a variant, then draw both views from its pool.
-            if self.config.stroke_ranges is not None:
-                start, end = self.config.stroke_ranges[entry_idx]
-                variant_idx = int(torch.randint(start, end, (1,), generator=rng).item())
-            else:
-                variant_idx = int(torch.randint(0, ds.config.num_variants, (1,), generator=rng).item())
-
-            pool_params, pool_latents = ds[variant_idx]  # (E, P, 4), (E, C, H, W)
-            perm = torch.randperm(pool_params.shape[0], generator=rng)[:n]
-            group_id = self._label_offsets[entry_idx] + variant_idx
-        else:
-            # StrokeDataset: sample flat example indices.
-            if self.config.stroke_ranges is not None:
-                start, end = self.config.stroke_ranges[entry_idx]
-                pool_size = end - start
-                perm = torch.randperm(pool_size, generator=rng)[:n] + start
-            else:
-                perm = torch.randperm(len(ds), generator=rng)[:n]
-            group_id = entry_idx
+        pool_params, pool_latents, variant_idx, perm = self._draw_variant_and_pool(
+            entry_idx, rng, n_draw=2 * ne,
+        )
+        group_id = self._label_offsets[entry_idx] + variant_idx
 
         view_a_idx = perm[:ne]
         view_b_idx = perm[ne:]
 
-        if isinstance(ds, VariantDataset):
-            view_a_latents = pool_latents[view_a_idx]
-            view_b_latents = pool_latents[view_b_idx]
-            view_a_params  = pool_params[view_a_idx]
-            view_b_params  = pool_params[view_b_idx]
-        else:
-            view_a_latents = ds.latent_tensors[view_a_idx]
-            view_b_latents = ds.latent_tensors[view_b_idx]
-            view_a_params  = ds.stroke_param_tensors[view_a_idx]
-            view_b_params  = ds.stroke_param_tensors[view_b_idx]
+        view_a_latents = pool_latents[view_a_idx]
+        view_b_latents = pool_latents[view_b_idx]
+        view_a_params  = pool_params[view_a_idx]
+        view_b_params  = pool_params[view_b_idx]
 
-        # Apply augment pipeline — both views share the same augment instances
-        # so that random decisions (e.g. permutation order) are consistent.
         for aug in self._augments[index]:
             view_a_params = aug.tensor_forward(view_a_params)
             view_b_params = aug.tensor_forward(view_b_params)
@@ -418,7 +409,5 @@ class ContrastiveDataset(Dataset):
         )
 
 
-def _ds_name(ds: "AnyDataset") -> str:
-    if isinstance(ds, VariantDataset):
-        return f"pipeline_spec='{ds.config.pipeline_spec}'"
-    return f"stroke_name='{ds.config.stroke_name}'"
+def _ds_name(ds: VariantDataset) -> str:
+    return f"pipeline_spec='{ds.config.pipeline_spec}'"

@@ -15,12 +15,12 @@ from src.example_learning_v2 import ExampleLearner, build_example_learner
 from src.stroke_rendering_v2.model import StrokeRenderer, build_stroke_renderer
 from src.strokes_v2 import (
     ImageEmbedder,
-    StrokeDataset,
     StrokeEmbedder,
     build_stroke_embedder,
     get_image_embedder_class,
     vae_decode,
 )
+from src.strokes_v2.variant_dataset import VariantDataset
 
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
@@ -31,6 +31,25 @@ LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 # Dataset
 # ---------------------------------------------------------------------------
 
+def _split_range(ds: VariantDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Train/test range for one variant dataset.
+
+    Axis depends on ``num_variants``: K>1 splits on the variant axis, K==1
+    splits on the example axis within the single variant.  See the
+    ``ContrastiveDataset`` module docstring for the corresponding sampling
+    semantics.
+    """
+    K = ds.config.num_variants
+    if K > 1:
+        n_train = max(1, int(K * frac))
+        n_train = min(n_train, K - 1)  # keep >=1 in the test split
+        return (0, n_train), (n_train, K)
+    E = ds.config.examples_per_variant
+    n_train = max(1, int(E * frac))
+    n_train = min(n_train, E - 1)
+    return (0, n_train), (n_train, E)
+
+
 def setup_datasets(
     cfg: ContrastiveConfig,
     logger: logging.Logger,
@@ -38,40 +57,43 @@ def setup_datasets(
     batch_size: int | None = None,
     seed_hash: int | None = None,
 ) -> tuple[ContrastiveDataset, DataLoader, DataLoader]:
-    """Load stroke datasets and build separate train/test ContrastiveDataLoaders.
+    """Load variant datasets and build separate train/test ContrastiveDataLoaders.
 
-    seed_hash should be set to accelerator.process_index in multi-GPU runs so
-    that each process generates distinct data for the same item indices.
+    ``seed_hash`` should be set to ``accelerator.process_index`` in multi-GPU
+    runs so that each process generates distinct data for the same item
+    indices.
 
-    Stroke datasets are kept on CPU so that DataLoader workers can sample in
+    Variant datasets are kept on CPU so that DataLoader workers can sample in
     parallel without touching CUDA (forked workers can't easily share a CUDA
     context), and so that the per-step H→D transfer is a single pinned async
-    copy rather than many tiny implicit index-tensor transfers.  The
-    ``device`` argument is still used downstream for eval views and model
-    setup.
+    copy rather than many tiny implicit index-tensor transfers.
     """
     cpu = torch.device("cpu")
-    stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
+    variant_datasets = [
+        VariantDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.stroke_dataset_dirs
     ]
 
     frac = cfg.training.stroke_train_fraction
-    train_ranges = [(0, int(len(ds) * frac)) for ds in stroke_datasets]
-    test_ranges  = [(int(len(ds) * frac), len(ds)) for ds in stroke_datasets]
-
-    for i, ds in enumerate(stroke_datasets):
-        n_train = train_ranges[i][1]
-        n_test  = len(ds) - n_train
+    train_ranges: list[tuple[int, int]] = []
+    test_ranges: list[tuple[int, int]] = []
+    for i, ds in enumerate(variant_datasets):
+        tr, te = _split_range(ds, frac)
+        train_ranges.append(tr)
+        test_ranges.append(te)
+        K = ds.config.num_variants
+        axis = "variants" if K > 1 else "examples"
         logger.info(
-            f"  stroke_datasets[{i}] ({ds.config.stroke_name}): "
-            f"{n_train} train / {n_test} test (of {len(ds)} total, fraction={frac})"
+            f"  variant_datasets[{i}] ({ds.config.pipeline_spec}): "
+            f"K={K}, E={ds.config.examples_per_variant} | "
+            f"{tr[1] - tr[0]} train / {te[1] - te[0]} test ({axis}-axis split, "
+            f"fraction={frac})"
         )
 
     weights = cfg.stroke_weights if cfg.stroke_weights else None
 
     common = dict(
-        stroke_datasets=stroke_datasets,
+        variant_datasets=variant_datasets,
         num_examples=cfg.num_examples,
         max_num_params=cfg.max_num_params,
         augments=cfg.augments,
@@ -124,34 +146,34 @@ def setup_unseen_loader(
     device: torch.device,
     batch_size: int | None = None,
 ) -> tuple["ContrastiveDataset | None", "DataLoader | None"]:
-    """Build an evaluation dataset + DataLoader for unseen strokes.
+    """Build an evaluation dataset + DataLoader for unseen variants.
 
-    Returns (None, None) only when no unseen strokes are configured.  A single
-    unseen stroke type is allowed via ``allow_single_type=True`` on the
-    dataset config — within-batch contrastive "negatives" in that case are
-    degenerate (``unseen_neg_sim`` collapses to 0) but the cross-pool metric
-    (``unseen_neg_sim_vs_train``) and the unseen row of the rectangular sim
-    grid remain meaningful.
+    Returns ``(None, None)`` when no unseen variants are configured.  A single
+    contrastive group is allowed via ``allow_single_type=True`` — within-batch
+    contrastive negatives are degenerate in that case, but the cross-pool
+    metric (``unseen_neg_sim_vs_train``) and the unseen row of the
+    rectangular sim grid remain meaningful.
     """
     if not cfg.unseen_stroke_dataset_dirs:
         return None, None
 
     cpu = torch.device("cpu")
-    unseen_stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
+    unseen_datasets = [
+        VariantDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.unseen_stroke_dataset_dirs
     ]
-    if len(unseen_stroke_datasets) < 2:
+    total_groups = sum(ds.config.num_variants for ds in unseen_datasets)
+    if total_groups < 2:
         logger.warning(
-            "unseen_stroke_dataset_dirs has only %d stroke type — within-batch "
-            "unseen_neg_sim will be 0; cross-pool unseen_neg_sim_vs_train is "
-            "still computed.",
-            len(unseen_stroke_datasets),
+            "unseen_strokes has only %d contrastive group(s) — "
+            "within-batch unseen_neg_sim will be 0; cross-pool "
+            "unseen_neg_sim_vs_train is still computed.",
+            total_groups,
         )
 
     unseen_weights = cfg.unseen_stroke_weights if cfg.unseen_stroke_weights else None
     dataset_cfg = ContrastiveDatasetConfig(
-        stroke_datasets=unseen_stroke_datasets,
+        variant_datasets=unseen_datasets,
         num_examples=cfg.num_examples,
         max_num_params=cfg.max_num_params,
         length=cfg.training.test_size,
@@ -179,18 +201,18 @@ def setup_unseen_loader(
 
 def setup_models(
     cfg: ContrastiveConfig,
-    stroke_datasets: list[StrokeDataset],
+    variant_datasets: list[VariantDataset],
     logger: logging.Logger,
     device: torch.device,
 ) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
     """Build all four models from config with randomly initialised weights.
 
     Injected fields (not required in the user-facing config dicts):
-      stroke_embedder : num_stroke_params — from first stroke dataset's num_params
+      stroke_embedder : num_stroke_params — from first variant dataset's num_params
       stroke_renderer : embedding_dim / image_size / image_channels /
                         num_stroke_tokens / cond_dim — all derived below
     """
-    ref_ds = stroke_datasets[0]
+    ref_ds = variant_datasets[0]
     num_stroke_params = ref_ds.num_params
     latent_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
 
@@ -1054,29 +1076,29 @@ def sample_eval_views(
     seed: int = 0,
     vis_batch_size: int = 0,
 ) -> dict[str, Any]:
-    """Sample one (view_a, view_b) pair per stroke type and embed both views.
+    """Sample one (view_a, view_b) pair per stroke entry and embed both views.
 
-    Uses ``dataset.sample_by_stroke_idx`` so the sampled pair is deterministic
-    given ``seed``; call with the same seed across epochs to keep the same
-    evaluation pair throughout a run.  When ``vis_batch_size > 0`` an extra
-    pool of visualisation targets (disjoint from view A/B) is also drawn per
-    stroke type — useful for building a reconstruction grid whose row count
-    is decoupled from ``num_examples``.
+    One row per stroke *entry* (pipeline spec).  For K>1 entries, a single
+    representative variant is drawn via ``dataset.sample_by_entry_idx`` and
+    all of view A, view B, and the vis pool are slices of that one variant;
+    this reduces to the "one variant per row" case for K==1 entries so the
+    sim / reconstruction grids behave identically to the pre-variant API.
+
+    ``seed`` makes both the variant pick and the within-variant slice
+    deterministic, so the same images reappear every epoch.  When
+    ``vis_batch_size > 0`` an extra pool of visualisation targets (disjoint
+    from view A/B) is drawn from the same variant.
 
     Returns a dict with keys:
-        labels:      list[str]                 — K stroke names
+        labels:      list[str]                 — one pipeline_spec per entry
         va_latents:  (K, E, C, H, W) tensor on ``device``
         va_params:   (K, E, P, 4)              on ``device``
         vb_latents:  (K, E, C, H, W)           on ``device``
         vb_params:   (K, E, P, 4)              on ``device``
         z_a:         (K, cond_dim)             — raw (un-normalised) embeddings
         z_b:         (K, cond_dim)
-        vis_latents: (K, vis_batch_size, C, H, W) on ``device``  [present iff
-                     ``vis_batch_size > 0``]
+        vis_latents: (K, vis_batch_size, C, H, W) on ``device``  [iff vbs > 0]
         vis_params:  (K, vis_batch_size, P, 4)    on ``device``  [ditto]
-
-    The raw latents and parameters are retained so downstream visualisation
-    (e.g. reconstruction grid) can reuse them without re-sampling.
     """
     for m in [stroke_embedder, image_embedder, example_learner]:
         m.eval()
@@ -1086,8 +1108,8 @@ def sample_eval_views(
     vis_lat_list, vis_par_list = [], []
     labels: list[str] = []
 
-    for k, ds in enumerate(dataset.config.stroke_datasets):
-        va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_stroke_idx(
+    for k, ds in enumerate(dataset.config.variant_datasets):
+        va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_entry_idx(
             k, seed=seed, vis_batch_size=vis_batch_size,
         )
         va_lat_list.append(va_lat.to(device))
@@ -1097,7 +1119,7 @@ def sample_eval_views(
         if vis_batch_size > 0:
             vis_lat_list.append(vis_lat.to(device))
             vis_par_list.append(vis_par.to(device))
-        labels.append(ds.config.stroke_name)
+        labels.append(ds.config.pipeline_spec)
 
     va_latents = torch.stack(va_lat_list, dim=0)  # (K, E, C, H, W)
     va_params  = torch.stack(va_par_list, dim=0)  # (K, E, P, 4)

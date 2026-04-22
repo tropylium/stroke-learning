@@ -361,6 +361,15 @@ class VariantDataset(Dataset):
     def __len__(self) -> int:
         return self.params.shape[0]
 
+    @property
+    def num_params(self) -> int:
+        """Number of model-input parameter slots (P axis of ``params``)."""
+        return self.params.shape[-2]
+
+    @property
+    def has_latents(self) -> bool:
+        return self.latents is not None
+
     def __getitem__(self, idx: int):
         # model_params: (E, P, 4) — fixed slots replaced with Null
         model_params = self.params[idx, :, -1, :, :]

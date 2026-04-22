@@ -111,14 +111,6 @@ def main(hydra_cfg: DictConfig) -> None:
     if run.unseen_loader is not None:
         run.unseen_loader = accelerator.prepare(run.unseen_loader)
 
-    # Per-stroke contrastive-eligibility mask.  Indexed by stroke_idx, so
-    # ``stroke_is_contrastive[stroke_idx]`` yields the per-batch mask inside
-    # ``train_epoch`` / ``evaluate``.  Only applied to the training pool —
-    # unseen-pool contrastive loss treats every stroke as contrastive.
-    stroke_is_contrastive = torch.tensor(
-        cfg.stroke_is_contrastive, dtype=torch.bool, device=device,
-    )
-
     logger.info(
         f"Dataset: {run.dataset.config.length} data points | "
         f"train={cfg.training.train_size}, test={cfg.training.test_size} | "
@@ -149,20 +141,18 @@ def main(hydra_cfg: DictConfig) -> None:
             for m in [run.stroke_embedder, run.image_embedder,
                       run.example_learner, run.renderer]
         )
-        # Flat name lists as top-level config keys so categorised stroke sets
-        # are at-a-glance in the WandB UI rather than buried under the nested
-        # ``cfg.strokes`` list of dicts.
+        # Flat pipeline-spec lists as top-level config keys so train / unseen
+        # catalogues are at-a-glance in the WandB UI rather than buried
+        # under nested dicts.
         wandb.config.update({
-            "train_stroke_names":       [s.name for s in cfg.strokes],
-            "contrastive_stroke_names": [s.name for s in cfg.strokes if not s.recon_only],
-            "recon_only_stroke_names":  [s.name for s in cfg.strokes if s.recon_only],
-            "unseen_stroke_names":      [s.name for s in cfg.unseen_strokes],
+            "train_stroke_names":  [s.name for s in cfg.strokes],
+            "unseen_stroke_names": [s.name for s in cfg.unseen_strokes],
         })
         stroke_table = wandb.Table(
-            columns=["name", "weight", "recon_only", "unseen"],
+            columns=["name", "weight", "unseen"],
             data=[
-                *[[s.name, s.weight, s.recon_only, False] for s in cfg.strokes],
-                *[[s.name, s.weight, s.recon_only, True]  for s in cfg.unseen_strokes],
+                *[[s.name, s.weight, False] for s in cfg.strokes],
+                *[[s.name, s.weight, True]  for s in cfg.unseen_strokes],
             ],
         )
         wandb.log({
@@ -183,7 +173,7 @@ def main(hydra_cfg: DictConfig) -> None:
         t = accelerator.reduce(t, reduction="mean")
         return {k: t[i].item() for i, k in enumerate(keys)}
 
-    def _run_evaluate(dataloader, apply_mask: bool = True) -> dict[str, float]:
+    def _run_evaluate(dataloader) -> dict[str, float]:
         return _reduce(evaluate(
             run.stroke_embedder,
             run.image_embedder,
@@ -195,7 +185,7 @@ def main(hydra_cfg: DictConfig) -> None:
             lambda_contrastive=cfg.lambda_contrastive,
             lambda_recon=cfg.lambda_recon,
             loss_type=cfg.loss_type,
-            stroke_is_contrastive=stroke_is_contrastive if apply_mask else None,
+            stroke_is_contrastive=None,
             recon_as_negatives=cfg.recon_as_negatives,
             variable_prefix=cfg.variable_prefix,
         ))
@@ -211,25 +201,13 @@ def main(hydra_cfg: DictConfig) -> None:
             vis_batch_size=cfg.wandb.vis_batch_size,
         )
 
-    # Name → recon_only lookup so sim-grid labels can be decorated with a
-    # "(recon)" suffix, keeping the recon-only diagonal visually distinct
-    # from contrastively-trained strokes.  Built once; cheap dict lookup.
-    _recon_only_by_name = {
-        s.name: s.recon_only
-        for s in (*cfg.strokes, *cfg.unseen_strokes)
-    }
-
-    def _decorate(labels: list[str]) -> list[str]:
-        return [f"{n} (recon)" if _recon_only_by_name.get(n) else n for n in labels]
-
     def _log_viz(eval_views, tag: str, step: int, cross_against=None) -> None:
         """Render sim + reconstruction grids from pre-sampled views and log to wandb.
 
         When ``cross_against`` is provided (another ``eval_views`` dict), the
         similarity grid becomes rectangular: rows are ``eval_views`` view A;
         columns are ``eval_views`` view B followed by ``cross_against`` view A,
-        with a vertical separator between the two column groups.  Useful for
-        comparing unseen-stroke geometry against training-stroke geometry.
+        with a vertical separator between the two column groups.
         """
         if cfg.wandb.disabled:
             return
@@ -238,15 +216,15 @@ def main(hydra_cfg: DictConfig) -> None:
         if cross_against is None:
             sim, labels = embed_similarity_matrix(eval_views)
             fig_sim = similarity_grid_plotly(
-                sim, _decorate(labels), title=f"sim_grid/{tag}",
+                sim, labels, title=f"sim_grid/{tag}",
             )
         else:
             sim, row_labels, col_labels, col_split = cross_pool_similarity_matrix(
                 eval_views, cross_against,
             )
             fig_sim = similarity_grid_plotly(
-                sim, _decorate(row_labels),
-                col_labels=_decorate(col_labels),
+                sim, row_labels,
+                col_labels=col_labels,
                 col_split=col_split,
                 title=f"sim_grid/{tag}",
                 x_label=f"view B ({tag}) | view A (train)",
@@ -308,7 +286,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 grad_clip=cfg.training.grad_clip,
                 renderer_subsample=cfg.training.renderer_subsample,
                 profiler=prof,
-                stroke_is_contrastive=stroke_is_contrastive,
+                stroke_is_contrastive=None,
                 recon_as_negatives=cfg.recon_as_negatives,
                 variable_prefix=cfg.variable_prefix,
             )
@@ -330,10 +308,7 @@ def main(hydra_cfg: DictConfig) -> None:
 
             unseen = None
             if run.unseen_loader is not None:
-                # Unseen pool is scored as if every stroke is contrastive —
-                # its recon_only flags (if any) are meaningless for an
-                # eval-only pool.
-                unseen = _run_evaluate(run.unseen_loader, apply_mask=False)
+                unseen = _run_evaluate(run.unseen_loader)
                 log_dict.update({f"unseen_test_{k}": v for k, v in unseen.items()})
 
             # Per-stroke-type eval views + cross-pool diagnostic.  Main process
@@ -393,7 +368,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,
                 renderer_subsample=cfg.training.renderer_subsample,
-                stroke_is_contrastive=stroke_is_contrastive,
+                stroke_is_contrastive=None,
                 recon_as_negatives=cfg.recon_as_negatives,
                 variable_prefix=cfg.variable_prefix,
             )
@@ -430,7 +405,7 @@ def main(hydra_cfg: DictConfig) -> None:
 
     final_unseen = None
     if run.unseen_loader is not None:
-        final_unseen = _run_evaluate(run.unseen_loader, apply_mask=False)
+        final_unseen = _run_evaluate(run.unseen_loader)
         final_log.update({f"model/final_unseen_test_{k}": v for k, v in final_unseen.items()})
         if accelerator.is_main_process:
             final_train_views  = _sample_eval_views(run.dataset)

@@ -10,15 +10,15 @@ defaults:
 # Optional run name (appended to the run directory timestamp).
 name: ""
 
-# Stroke names (resolved to strokes/{name} automatically).
+# Stroke catalogue (resolved to variants/{name} on disk automatically —
+# every stroke is backed by a VariantDataset, with plain strokes being
+# degenerate 1-variant pipelines).  Each entry is a PipelineSpec string.
 # At least one entry required.
 strokes: []
-strokes_ratio: []
 
-# Unseen stroke evaluation (optional).  Same format as strokes.
+# Unseen stroke evaluation (optional).  Same format as ``strokes``.
 # When non-empty, a separate contrastive evaluation is run during training.
 unseen_strokes: []
-unseen_strokes_ratio: []
 
 # Number of support examples per view.
 # Automatically propagated to example_learner.num_examples.
@@ -61,9 +61,9 @@ loss_type: supcon
 # Contrastive loss temperature.
 temperature: 0.07
 
-# If true, recon_only strokes still appear as negative candidates for
-# contrastive rows (extra hard negatives).  If false (default), recon_only
-# strokes are invisible to the contrastive graph entirely.
+# Placeholder for a future per-variant ``recon_only`` mask (analogous to
+# Proposal 1 on the old stroke API).  Inert in the current variant-only
+# MVP — every variant is treated as contrastive.
 recon_as_negatives: false
 
 # Proposal 3: variable-length example prefixes.  When true, the example
@@ -112,7 +112,7 @@ training:
   # wait(5)+warmup(5)+active(10) window doesn't run for the whole epoch.
   profile: false
 
-  # DataLoader worker count.  Stroke datasets are CPU-resident and
+  # DataLoader worker count.  Variant datasets are CPU-resident and
   # __getitem__ does pure-CPU sampling + augment work, so parallel workers
   # give a direct speedup.  Workers are re-forked each epoch so the main
   # process's update_epoch propagates via copy-on-write.
@@ -127,8 +127,10 @@ training:
   train_size: 9000
   test_size: 1000
 
-  # First stroke_train_fraction of each stroke dataset is used for training;
-  # the rest is strictly reserved for test evaluation.
+  # First ``stroke_train_fraction`` of each variant dataset is used for training;
+  # the rest is strictly reserved for test evaluation.  Split axis depends on
+  # ``num_variants``: K>1 splits variants, K=1 splits examples within the
+  # single variant.  See ``setup_datasets`` for the dispatch.
   stroke_train_fraction: 0.9
 
   # Per-module learning rates.
