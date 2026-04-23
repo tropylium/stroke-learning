@@ -185,6 +185,20 @@ class ContrastiveDataset(Dataset):
     # Helpers                                                             #
     # ------------------------------------------------------------------ #
 
+    def group_ids_to_entry_idx(self, group_ids: torch.Tensor) -> torch.Tensor:
+        """Vectorised group_id → entry_idx lookup.
+
+        ``group_ids`` is an int tensor of any shape; the returned tensor has
+        the same shape with ``entry_idx`` values.  Uses ``searchsorted`` on
+        the packed offsets — O(N log D) where D = #datasets.
+        """
+        offsets = torch.tensor(
+            self._label_offsets, dtype=torch.long, device=group_ids.device,
+        )
+        return torch.clamp_min(
+            torch.searchsorted(offsets, group_ids.long(), right=True) - 1, 0,
+        )
+
     def decode_group_id(self, group_id: int) -> tuple[int, int]:
         """Map a packed contrastive group id to ``(entry_idx, variant_idx)``.
 

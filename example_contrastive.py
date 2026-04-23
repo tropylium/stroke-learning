@@ -10,12 +10,15 @@ from omegaconf import DictConfig, OmegaConf
 
 import wandb
 from src.example_contrastive.config import ContrastiveConfig
+from src.example_contrastive.dataset import ContrastiveDataset
 from src.example_contrastive.run import ContrastiveRun
 from src.example_contrastive.setup import (
     cross_pool_neg_sim,
     cross_pool_similarity_matrix,
     embed_similarity_matrix,
     evaluate,
+    per_dataset_recon_diagnostics,
+    reconstruction_grid_by_rank_figure,
     reconstruction_grid_figure,
     sample_eval_views,
     similarity_grid_plotly,
@@ -173,8 +176,18 @@ def main(hydra_cfg: DictConfig) -> None:
         t = accelerator.reduce(t, reduction="mean")
         return {k: t[i].item() for i, k in enumerate(keys)}
 
-    def _run_evaluate(dataloader) -> dict[str, float]:
-        return _reduce(evaluate(
+    def _run_evaluate(
+        dataloader,
+        return_per_item: bool = False,
+    ) -> tuple[dict[str, float], dict[str, torch.Tensor]]:
+        """Run evaluate() and reduce scalars across ranks.
+
+        When ``return_per_item=True`` also gathers the per-item tensors
+        across ranks so downstream diagnostics (quantiles, per-dataset
+        breakdown, rank-based viz) see the full eval set.  Gathered
+        tensors are returned on CPU to bound GPU memory.
+        """
+        out = evaluate(
             run.stroke_embedder,
             run.image_embedder,
             run.example_learner,
@@ -188,7 +201,16 @@ def main(hydra_cfg: DictConfig) -> None:
             stroke_is_contrastive=None,
             recon_as_negatives=cfg.recon_as_negatives,
             variable_prefix=cfg.variable_prefix,
-        ))
+            return_per_item=return_per_item,
+        )
+        if return_per_item:
+            scalars, per_item = out
+            gathered = {
+                k: accelerator.gather_for_metrics(v).detach().cpu()
+                for k, v in per_item.items()
+            }
+            return _reduce(scalars), gathered
+        return _reduce(out), {}
 
     def _sample_eval_views(dataset):
         """Wrap sample_eval_views with the current model bundle."""
@@ -200,6 +222,55 @@ def main(hydra_cfg: DictConfig) -> None:
             device,
             vis_batch_size=cfg.wandb.vis_batch_size,
         )
+
+    # Per-dataset recon tables — one row per dataset per eval, logged fresh
+    # each step.  Weave concats across history via
+    # ``runs.history.concat.table("<tag>/per_dataset").rows``.
+    def _log_per_dataset(
+        dataset: ContrastiveDataset,
+        per_item: dict[str, torch.Tensor],
+        tag: str,  # "test" or "unseen"
+        step: int,
+    ) -> dict[str, float]:
+        """Log per-dataset recon rows for this eval; return distributional globals."""
+        global_metrics, rows = per_dataset_recon_diagnostics(
+            dataset,
+            per_item["per_item_recon"],
+            per_item["per_item_group_id"],
+        )
+        cols = ["epoch"] + list(rows[0].keys()) if rows else ["epoch"]
+        data = [[step] + list(r.values()) for r in rows]
+        # wandb.Table + wandb.log are no-ops under wandb.disabled mode.
+        wandb.log(
+            {f"{tag}/per_dataset": wandb.Table(columns=cols, data=data)},
+            step=step,
+        )
+        return global_metrics
+
+    def _log_rank_figure(
+        dataset: ContrastiveDataset,
+        per_item: dict[str, torch.Tensor],
+        tag: str,
+        step: int,
+    ) -> None:
+        import matplotlib.pyplot as plt
+        fig = reconstruction_grid_by_rank_figure(
+            run.stroke_embedder,
+            run.image_embedder,
+            run.example_learner,
+            run.renderer,
+            run.vae,
+            dataset,
+            per_item,
+            device,
+            k_per_rank=cfg.wandb.vis_batch_size or 3,
+            # Resample "random" per-epoch so the middle rows vary across epochs
+            # even when best/worst items are stable.
+            random_seed=step,
+            title=f"reconstruction_by_rank/{tag}",
+        )
+        wandb.log({f"reconstruction_by_rank/{tag}": wandb.Image(fig)}, step=step)
+        plt.close(fig)
 
     def _log_viz(eval_views, tag: str, step: int, cross_against=None) -> None:
         """Render sim + reconstruction grids from pre-sampled views and log to wandb.
@@ -303,13 +374,16 @@ def main(hydra_cfg: DictConfig) -> None:
 
         # Evaluation at epoch 0 gives an untrained baseline
         if epoch % cfg.wandb.test_interval == 0:
-            test = _run_evaluate(run.test_loader)
-            log_dict: dict = {f"test_{k}": v for k, v in test.items()}
+            test, test_items = _run_evaluate(run.test_loader, return_per_item=True)
+            log_dict: dict = {f"test/{k}": v for k, v in test.items()}
 
             unseen = None
+            unseen_items: dict[str, torch.Tensor] = {}
             if run.unseen_loader is not None:
-                unseen = _run_evaluate(run.unseen_loader)
-                log_dict.update({f"unseen_test_{k}": v for k, v in unseen.items()})
+                unseen, unseen_items = _run_evaluate(
+                    run.unseen_loader, return_per_item=True,
+                )
+                log_dict.update({f"unseen/{k}": v for k, v in unseen.items()})
 
             # Per-stroke-type eval views + cross-pool diagnostic.  Main process
             # only: sample_eval_views is deterministic (seed=0) and produces
@@ -318,22 +392,39 @@ def main(hydra_cfg: DictConfig) -> None:
             unseen_eval_views = None
             neg_sim_vs_train: float | None = None
             if accelerator.is_main_process:
+                # Per-dataset recon table + distributional globals (median / p25 / p75).
+                test_globals = _log_per_dataset(
+                    run.test_loader.dataset, test_items, "test", epoch,
+                )
+                log_dict.update({f"test/{k}": v for k, v in test_globals.items()})
+                if run.unseen_loader is not None:
+                    unseen_globals = _log_per_dataset(
+                        run.unseen_loader.dataset, unseen_items, "unseen", epoch,
+                    )
+                    log_dict.update(
+                        {f"unseen/{k}": v for k, v in unseen_globals.items()}
+                    )
+
                 train_eval_views = _sample_eval_views(run.dataset)
                 if run.unseen_dataset is not None:
                     unseen_eval_views = _sample_eval_views(run.unseen_dataset)
                     neg_sim_vs_train = cross_pool_neg_sim(
                         unseen_eval_views, train_eval_views,
                     )
-                    log_dict["unseen_test_neg_sim_vs_train"] = neg_sim_vs_train
+                    log_dict["unseen/neg_sim_vs_train"] = neg_sim_vs_train
 
             wandb.log(log_dict, step=epoch)
 
             if accelerator.is_main_process:
                 _log_viz(train_eval_views, "train", epoch)
+                _log_rank_figure(run.test_loader.dataset, test_items, "test", epoch)
                 if unseen_eval_views is not None:
                     _log_viz(
                         unseen_eval_views, "unseen", epoch,
                         cross_against=train_eval_views,
+                    )
+                    _log_rank_figure(
+                        run.unseen_loader.dataset, unseen_items, "unseen", epoch,
                     )
 
             unseen_suffix = (
@@ -388,7 +479,7 @@ def main(hydra_cfg: DictConfig) -> None:
 
         if epoch % cfg.wandb.log_interval == 0:
             wandb.log({
-                **{f"train_{k}": v for k, v in train.items()},
+                **{f"train/{k}": v for k, v in train.items()},
                 **lr_log,
             }, step=epoch)
             logger.info(
@@ -400,18 +491,42 @@ def main(hydra_cfg: DictConfig) -> None:
             )
 
     # Final evaluation and checkpoint
-    final = _run_evaluate(run.test_loader)
-    final_log: dict = {f"model/final_test_{k}": v for k, v in final.items()}
+    final, final_items = _run_evaluate(run.test_loader, return_per_item=True)
+    final_log: dict = {f"test/final_{k}": v for k, v in final.items()}
 
     final_unseen = None
+    final_unseen_items: dict[str, torch.Tensor] = {}
     if run.unseen_loader is not None:
-        final_unseen = _run_evaluate(run.unseen_loader)
-        final_log.update({f"model/final_unseen_test_{k}": v for k, v in final_unseen.items()})
+        final_unseen, final_unseen_items = _run_evaluate(
+            run.unseen_loader, return_per_item=True,
+        )
+        final_log.update({f"unseen/final_{k}": v for k, v in final_unseen.items()})
         if accelerator.is_main_process:
             final_train_views  = _sample_eval_views(run.dataset)
             final_unseen_views = _sample_eval_views(run.unseen_dataset)
-            final_log["model/final_unseen_test_neg_sim_vs_train"] = cross_pool_neg_sim(
+            final_log["unseen/final_neg_sim_vs_train"] = cross_pool_neg_sim(
                 final_unseen_views, final_train_views,
+            )
+
+    if accelerator.is_main_process:
+        test_globals = _log_per_dataset(
+            run.test_loader.dataset, final_items, "test", cfg.training.epochs,
+        )
+        final_log.update({f"test/final_{k}": v for k, v in test_globals.items()})
+        _log_rank_figure(
+            run.test_loader.dataset, final_items, "test", cfg.training.epochs,
+        )
+        if run.unseen_loader is not None:
+            unseen_globals = _log_per_dataset(
+                run.unseen_loader.dataset, final_unseen_items,
+                "unseen", cfg.training.epochs,
+            )
+            final_log.update(
+                {f"unseen/final_{k}": v for k, v in unseen_globals.items()}
+            )
+            _log_rank_figure(
+                run.unseen_loader.dataset, final_unseen_items,
+                "unseen", cfg.training.epochs,
             )
 
     wandb.log(final_log, step=cfg.training.epochs)

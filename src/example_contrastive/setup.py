@@ -805,7 +805,8 @@ def evaluate(
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
     recon_as_negatives: bool = False,
     variable_prefix: bool = False,
-) -> dict[str, float]:
+    return_per_item: bool = False,
+) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
     """Compute mean losses + similarity diagnostics over all batches.
 
     Mirrors ``train_epoch`` but without any backward / optimizer step.  With
@@ -814,6 +815,12 @@ def evaluate(
     the scalar ``loss_recon`` (which equals the mean over the per-prefix
     values — same quantity the optimizer sees).  When the flag is off the
     returned dict is byte-identical to the pre-Proposal-3 output.
+
+    When ``return_per_item=True`` also returns a second dict with the
+    per-anchor reconstruction loss (mean over E, C, H, W) and the item's
+    ``group_id``.  Shapes are ``(N_local,)`` where N_local is this rank's
+    share of the eval set; the caller is responsible for any cross-rank
+    gathering (e.g. ``accelerator.gather``).
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
@@ -822,6 +829,16 @@ def evaluate(
     # Per-prefix recon accumulator — lazily sized on first batch so callers
     # don't have to pass num_examples explicitly.
     per_k_recon: torch.Tensor | None = None
+
+    per_item_recon_chunks: list[torch.Tensor] = []
+    per_item_group_chunks: list[torch.Tensor] = []
+    # View tensors cached on CPU so a downstream rank-based viz can run a
+    # short forward pass on just the selected items without needing to
+    # re-index the (potentially DDP-sharded) test dataset.
+    va_lat_chunks: list[torch.Tensor] = []
+    va_par_chunks: list[torch.Tensor] = []
+    vb_lat_chunks: list[torch.Tensor] = []
+    vb_par_chunks: list[torch.Tensor] = []
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
@@ -846,10 +863,23 @@ def evaluate(
         )
         loss_recon = F.mse_loss(pred_b, gt_b)
 
+        B_loc, E_loc = vb_latents.shape[:2]
+        pred_be = pred_b.view(B_loc, E_loc, *pred_b.shape[1:])
+        gt_be   = gt_b.view(B_loc, E_loc, *gt_b.shape[1:])
+
+        if return_per_item:
+            # Per-anchor recon: mean over (E, C, H, W) → (B,).  Matches the
+            # granularity of one dataloader item, so ranking / per-dataset
+            # aggregation and group_id attribution line up one-to-one.
+            per_item = ((pred_be - gt_be) ** 2).mean(dim=(1, 2, 3, 4))
+            per_item_recon_chunks.append(per_item.detach())
+            per_item_group_chunks.append(stroke_idx.detach())
+            va_lat_chunks.append(va_latents.detach())
+            va_par_chunks.append(va_params.detach())
+            vb_lat_chunks.append(vb_latents.detach())
+            vb_par_chunks.append(vb_params.detach())
+
         if variable_prefix:
-            B_loc, E_loc = vb_latents.shape[:2]
-            pred_be = pred_b.view(B_loc, E_loc, *pred_b.shape[1:])
-            gt_be   = gt_b.view(B_loc, E_loc, *gt_b.shape[1:])
             # Mean over B, C, H, W — keep E axis so we can report per-prefix.
             per_k = ((pred_be - gt_be) ** 2).mean(dim=(0, 2, 3, 4))  # (E,)
             if per_k_recon is None:
@@ -884,6 +914,20 @@ def evaluate(
         per_k_recon = per_k_recon / n
         for k in range(per_k_recon.shape[0]):
             out[f"loss_recon_k{k + 1}"] = per_k_recon[k].item()
+
+    if return_per_item:
+        def _cat(chunks: list[torch.Tensor]) -> torch.Tensor:
+            return torch.cat(chunks, dim=0) if chunks else torch.empty(0, device=device)
+
+        per_item_extras = {
+            "per_item_recon":     _cat(per_item_recon_chunks),
+            "per_item_group_id":  _cat(per_item_group_chunks),
+            "va_latents":         _cat(va_lat_chunks),
+            "va_params":          _cat(va_par_chunks),
+            "vb_latents":         _cat(vb_lat_chunks),
+            "vb_params":          _cat(vb_par_chunks),
+        }
+        return out, per_item_extras
     return out
 
 
@@ -1290,6 +1334,172 @@ def reconstruction_grid_figure(
                 ax.set_yticks([])
         axes[row_gt, 0].set_ylabel(f"orig {n}", fontsize=9)
         axes[row_pred, 0].set_ylabel(f"recon {n}", fontsize=9)
+
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Per-dataset / rank-based eval diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _mean_median(x: torch.Tensor) -> dict[str, float]:
+    """Return mean/median for a 1-D tensor.
+
+    Empty input yields NaNs — so downstream wandb tables don't silently
+    drop rows for datasets that happened to receive zero items this epoch
+    (e.g. a weight-zeroed entry in the ranged dataloader).
+    """
+    if x.numel() == 0:
+        nan = float("nan")
+        return {"mean": nan, "median": nan}
+    xf = x.float().cpu()
+    return {
+        "mean":   float(xf.mean().item()),
+        "median": float(xf.median().item()),
+    }
+
+
+def per_dataset_recon_diagnostics(
+    dataset: ContrastiveDataset,
+    per_item_recon: torch.Tensor,     # (N,)
+    per_item_group_id: torch.Tensor,  # (N,) int
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Split per-item recon losses by entry_idx; compute mean + median.
+
+    Returns:
+        global_metrics: dict with ``loss_recon_mean`` / ``loss_recon_median``.
+            Global ``loss_recon`` is already in ``evaluate()``'s scalar dict;
+            the median here is the additional distributional summary.
+        rows: one dict per entry_idx with keys
+            ``dataset``, ``n_items``, ``loss_recon_{mean,median}``.
+            Suitable for direct insertion into a ``wandb.Table``.
+    """
+    global_metrics = {
+        f"loss_recon_{k}": v for k, v in _mean_median(per_item_recon).items()
+    }
+
+    entry_idx = dataset.group_ids_to_entry_idx(per_item_group_id).cpu()
+    recon_cpu = per_item_recon.detach().cpu()
+
+    rows: list[dict[str, Any]] = []
+    for i, ds in enumerate(dataset.config.stroke_datasets):
+        mask = entry_idx == i
+        sub = recon_cpu[mask]
+        q = _mean_median(sub)
+        rows.append({
+            "dataset": ds.config.name,
+            "n_items": int(sub.numel()),
+            "loss_recon_mean":   q["mean"],
+            "loss_recon_median": q["median"],
+        })
+    return global_metrics, rows
+
+
+@torch.no_grad()
+def reconstruction_grid_by_rank_figure(
+    stroke_embedder: nn.Module,
+    image_embedder: nn.Module,
+    example_learner: nn.Module,
+    renderer: nn.Module,
+    vae: Any,
+    dataset: ContrastiveDataset,
+    per_item: dict[str, torch.Tensor],
+    device: torch.device,
+    k_per_rank: int = 3,
+    random_seed: int = 0,
+    title: str = "Reconstruction by rank",
+) -> Figure:
+    """Best / random / worst reconstruction grid, selected by per-item loss.
+
+    ``per_item`` is the dict returned by ``evaluate(..., return_per_item=True)``
+    (optionally after an ``accelerator.gather`` across ranks): keys
+    ``per_item_recon``, ``per_item_group_id``, ``va_latents``, ``va_params``,
+    ``vb_latents``, ``vb_params``.
+
+    Produces a ``(3*2) × k_per_rank`` grid:
+        rows 0/1: best  — GT / recon (lowest per-anchor recon loss)
+        rows 2/3: random — GT / recon (re-sampled via ``random_seed``)
+        rows 4/5: worst — GT / recon (highest per-anchor recon loss)
+    """
+    for m in [stroke_embedder, image_embedder, example_learner, renderer]:
+        m.eval()
+
+    losses_cpu = per_item["per_item_recon"].detach().cpu()
+    groups_cpu = per_item["per_item_group_id"].detach().cpu()
+    N = losses_cpu.numel()
+    if N == 0:
+        fig = Figure(figsize=(4, 2))
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(1, 1, 1)
+        ax.text(0.5, 0.5, "(no eval items)", ha="center", va="center")
+        ax.set_axis_off()
+        return fig
+    k = max(1, min(k_per_rank, N))
+
+    order = torch.argsort(losses_cpu)
+    best_idx  = order[:k]
+    worst_idx = order[-k:].flip(0)  # worst-first
+    rand_gen = torch.Generator().manual_seed(random_seed)
+    rand_idx = torch.randperm(N, generator=rand_gen)[:k]
+
+    sections: list[tuple[str, torch.Tensor]] = [
+        ("best",   best_idx),
+        ("random", rand_idx),
+        ("worst",  worst_idx),
+    ]
+    all_idx = torch.cat([idx for _, idx in sections], dim=0)
+
+    va_latents = per_item["va_latents"][all_idx].to(device)  # (M, E, C, H, W)
+    va_params  = per_item["va_params"][all_idx].to(device)
+    vb_latents = per_item["vb_latents"][all_idx].to(device)
+    vb_params  = per_item["vb_params"][all_idx].to(device)
+
+    z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
+                      va_latents, va_params)              # (M, D)
+    pred_b, gt_b = _reconstruct_cross_view(
+        stroke_embedder, renderer, z_a, vb_params, vb_latents,
+    )  # (M*E, C, H, W)
+
+    M, E = vb_latents.shape[:2]
+    pred_be = pred_b.view(M, E, *pred_b.shape[1:])
+    gt_be   = gt_b.view(M, E, *gt_b.shape[1:])
+
+    # Show the first of E targets per item — per-anchor loss is already
+    # averaged over E, so single-view plotting preserves the ordering.
+    gt_rgb   = vae_decode(vae, gt_be[:, 0]).detach().cpu().clamp(0, 1)
+    pred_rgb = vae_decode(vae, pred_be[:, 0]).detach().cpu().clamp(0, 1)
+    gt_np    = gt_rgb.permute(0, 2, 3, 1).numpy()
+    pred_np  = pred_rgb.permute(0, 2, 3, 1).numpy()
+
+    fig = Figure(figsize=(max(4, k * 1.8), 1.8 * 2 * len(sections) + 0.4))
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2 * len(sections), k, squeeze=False)
+
+    cursor = 0
+    for s, (label, idx_t) in enumerate(sections):
+        row_gt, row_pred = 2 * s, 2 * s + 1
+        for j in range(k):
+            flat = cursor + j
+            ax_gt, ax_pred = axes[row_gt, j], axes[row_pred, j]
+            ax_gt.imshow(gt_np[flat])
+            ax_pred.imshow(pred_np[flat])
+            item_idx = int(idx_t[j].item())
+            loss_val = float(losses_cpu[item_idx].item())
+            gid = int(groups_cpu[item_idx].item())
+            try:
+                glabel = dataset.group_label(gid)
+            except Exception:
+                glabel = f"gid={gid}"
+            ax_gt.set_title(f"{glabel}\nL={loss_val:.4f}", fontsize=7)
+            for ax in (ax_gt, ax_pred):
+                ax.set_xticks([])
+                ax.set_yticks([])
+        axes[row_gt, 0].set_ylabel(f"{label}\norig", fontsize=9)
+        axes[row_pred, 0].set_ylabel(f"{label}\nrecon", fontsize=9)
+        cursor += k
 
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
