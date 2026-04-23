@@ -1,6 +1,7 @@
 from .arc import Arc
 from .circle import Circle
 from .line import Line
+from .material_icon import MaterialIcon
 from .pixel import Pixel
 from .qbc import QBC
 from .rectangle import Rectangle
@@ -19,6 +20,7 @@ __all__ = [
     "Rectangle",
     "RectangleCorners",
     "Line",
+    "MaterialIcon",
     "Pixel",
     "Triangle",
     "SimpleGradient",
