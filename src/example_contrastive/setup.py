@@ -15,12 +15,12 @@ from src.example_learning_v2 import ExampleLearner, build_example_learner
 from src.stroke_rendering_v2.model import StrokeRenderer, build_stroke_renderer
 from src.strokes_v2 import (
     ImageEmbedder,
-    StrokeDataset,
     StrokeEmbedder,
     build_stroke_embedder,
     get_image_embedder_class,
     vae_decode,
 )
+from src.strokes_v2.stroke_dataset import StrokeDataset
 
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
@@ -31,6 +31,25 @@ LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 # Dataset
 # ---------------------------------------------------------------------------
 
+def _split_range(ds: StrokeDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Train/test range for one stroke dataset.
+
+    Axis depends on ``num_variants``: K>1 splits on the variant axis, K==1
+    splits on the example axis within the single variant.  See the
+    ``ContrastiveDataset`` module docstring for the corresponding sampling
+    semantics.
+    """
+    K = ds.config.num_variants
+    if K > 1:
+        n_train = max(1, int(K * frac))
+        n_train = min(n_train, K - 1)  # keep >=1 in the test split
+        return (0, n_train), (n_train, K)
+    E = ds.config.examples_per_variant
+    n_train = max(1, int(E * frac))
+    n_train = min(n_train, E - 1)
+    return (0, n_train), (n_train, E)
+
+
 def setup_datasets(
     cfg: ContrastiveConfig,
     logger: logging.Logger,
@@ -40,15 +59,14 @@ def setup_datasets(
 ) -> tuple[ContrastiveDataset, DataLoader, DataLoader]:
     """Load stroke datasets and build separate train/test ContrastiveDataLoaders.
 
-    seed_hash should be set to accelerator.process_index in multi-GPU runs so
-    that each process generates distinct data for the same item indices.
+    ``seed_hash`` should be set to ``accelerator.process_index`` in multi-GPU
+    runs so that each process generates distinct data for the same item
+    indices.
 
     Stroke datasets are kept on CPU so that DataLoader workers can sample in
     parallel without touching CUDA (forked workers can't easily share a CUDA
     context), and so that the per-step H→D transfer is a single pinned async
-    copy rather than many tiny implicit index-tensor transfers.  The
-    ``device`` argument is still used downstream for eval views and model
-    setup.
+    copy rather than many tiny implicit index-tensor transfers.
     """
     cpu = torch.device("cpu")
     stroke_datasets = [
@@ -57,15 +75,19 @@ def setup_datasets(
     ]
 
     frac = cfg.training.stroke_train_fraction
-    train_ranges = [(0, int(len(ds) * frac)) for ds in stroke_datasets]
-    test_ranges  = [(int(len(ds) * frac), len(ds)) for ds in stroke_datasets]
-
+    train_ranges: list[tuple[int, int]] = []
+    test_ranges: list[tuple[int, int]] = []
     for i, ds in enumerate(stroke_datasets):
-        n_train = train_ranges[i][1]
-        n_test  = len(ds) - n_train
+        tr, te = _split_range(ds, frac)
+        train_ranges.append(tr)
+        test_ranges.append(te)
+        K = ds.config.num_variants
+        axis = "variants" if K > 1 else "examples"
         logger.info(
-            f"  stroke_datasets[{i}] ({ds.config.stroke_name}): "
-            f"{n_train} train / {n_test} test (of {len(ds)} total, fraction={frac})"
+            f"  stroke_datasets[{i}] ({ds.config.name}): "
+            f"K={K}, E={ds.config.examples_per_variant} | "
+            f"{tr[1] - tr[0]} train / {te[1] - te[0]} test ({axis}-axis split, "
+            f"fraction={frac})"
         )
 
     weights = cfg.stroke_weights if cfg.stroke_weights else None
@@ -124,34 +146,34 @@ def setup_unseen_loader(
     device: torch.device,
     batch_size: int | None = None,
 ) -> tuple["ContrastiveDataset | None", "DataLoader | None"]:
-    """Build an evaluation dataset + DataLoader for unseen strokes.
+    """Build an evaluation dataset + DataLoader for unseen variants.
 
-    Returns (None, None) only when no unseen strokes are configured.  A single
-    unseen stroke type is allowed via ``allow_single_type=True`` on the
-    dataset config — within-batch contrastive "negatives" in that case are
-    degenerate (``unseen_neg_sim`` collapses to 0) but the cross-pool metric
-    (``unseen_neg_sim_vs_train``) and the unseen row of the rectangular sim
-    grid remain meaningful.
+    Returns ``(None, None)`` when no unseen variants are configured.  A single
+    contrastive group is allowed via ``allow_single_type=True`` — within-batch
+    contrastive negatives are degenerate in that case, but the cross-pool
+    metric (``unseen_neg_sim_vs_train``) and the unseen row of the
+    rectangular sim grid remain meaningful.
     """
     if not cfg.unseen_stroke_dataset_dirs:
         return None, None
 
     cpu = torch.device("cpu")
-    unseen_stroke_datasets = [
+    unseen_datasets = [
         StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.unseen_stroke_dataset_dirs
     ]
-    if len(unseen_stroke_datasets) < 2:
+    total_groups = sum(ds.config.num_variants for ds in unseen_datasets)
+    if total_groups < 2:
         logger.warning(
-            "unseen_stroke_dataset_dirs has only %d stroke type — within-batch "
-            "unseen_neg_sim will be 0; cross-pool unseen_neg_sim_vs_train is "
-            "still computed.",
-            len(unseen_stroke_datasets),
+            "unseen_strokes has only %d contrastive group(s) — "
+            "within-batch unseen_neg_sim will be 0; cross-pool "
+            "unseen_neg_sim_vs_train is still computed.",
+            total_groups,
         )
 
     unseen_weights = cfg.unseen_stroke_weights if cfg.unseen_stroke_weights else None
     dataset_cfg = ContrastiveDatasetConfig(
-        stroke_datasets=unseen_stroke_datasets,
+        stroke_datasets=unseen_datasets,
         num_examples=cfg.num_examples,
         max_num_params=cfg.max_num_params,
         length=cfg.training.test_size,
@@ -783,7 +805,8 @@ def evaluate(
     stroke_is_contrastive: torch.Tensor | None = None,  # (K,) bool on device
     recon_as_negatives: bool = False,
     variable_prefix: bool = False,
-) -> dict[str, float]:
+    return_per_item: bool = False,
+) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
     """Compute mean losses + similarity diagnostics over all batches.
 
     Mirrors ``train_epoch`` but without any backward / optimizer step.  With
@@ -792,6 +815,12 @@ def evaluate(
     the scalar ``loss_recon`` (which equals the mean over the per-prefix
     values — same quantity the optimizer sees).  When the flag is off the
     returned dict is byte-identical to the pre-Proposal-3 output.
+
+    When ``return_per_item=True`` also returns a second dict with the
+    per-anchor reconstruction loss (mean over E, C, H, W) and the item's
+    ``group_id``.  Shapes are ``(N_local,)`` where N_local is this rank's
+    share of the eval set; the caller is responsible for any cross-rank
+    gathering (e.g. ``accelerator.gather``).
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
@@ -800,6 +829,16 @@ def evaluate(
     # Per-prefix recon accumulator — lazily sized on first batch so callers
     # don't have to pass num_examples explicitly.
     per_k_recon: torch.Tensor | None = None
+
+    per_item_recon_chunks: list[torch.Tensor] = []
+    per_item_group_chunks: list[torch.Tensor] = []
+    # View tensors cached on CPU so a downstream rank-based viz can run a
+    # short forward pass on just the selected items without needing to
+    # re-index the (potentially DDP-sharded) test dataset.
+    va_lat_chunks: list[torch.Tensor] = []
+    va_par_chunks: list[torch.Tensor] = []
+    vb_lat_chunks: list[torch.Tensor] = []
+    vb_par_chunks: list[torch.Tensor] = []
 
     for batch in dataloader:
         stroke_idx, va_latents, va_params, vb_latents, vb_params = batch
@@ -824,10 +863,23 @@ def evaluate(
         )
         loss_recon = F.mse_loss(pred_b, gt_b)
 
+        B_loc, E_loc = vb_latents.shape[:2]
+        pred_be = pred_b.view(B_loc, E_loc, *pred_b.shape[1:])
+        gt_be   = gt_b.view(B_loc, E_loc, *gt_b.shape[1:])
+
+        if return_per_item:
+            # Per-anchor recon: mean over (E, C, H, W) → (B,).  Matches the
+            # granularity of one dataloader item, so ranking / per-dataset
+            # aggregation and group_id attribution line up one-to-one.
+            per_item = ((pred_be - gt_be) ** 2).mean(dim=(1, 2, 3, 4))
+            per_item_recon_chunks.append(per_item.detach())
+            per_item_group_chunks.append(stroke_idx.detach())
+            va_lat_chunks.append(va_latents.detach())
+            va_par_chunks.append(va_params.detach())
+            vb_lat_chunks.append(vb_latents.detach())
+            vb_par_chunks.append(vb_params.detach())
+
         if variable_prefix:
-            B_loc, E_loc = vb_latents.shape[:2]
-            pred_be = pred_b.view(B_loc, E_loc, *pred_b.shape[1:])
-            gt_be   = gt_b.view(B_loc, E_loc, *gt_b.shape[1:])
             # Mean over B, C, H, W — keep E axis so we can report per-prefix.
             per_k = ((pred_be - gt_be) ** 2).mean(dim=(0, 2, 3, 4))  # (E,)
             if per_k_recon is None:
@@ -862,6 +914,20 @@ def evaluate(
         per_k_recon = per_k_recon / n
         for k in range(per_k_recon.shape[0]):
             out[f"loss_recon_k{k + 1}"] = per_k_recon[k].item()
+
+    if return_per_item:
+        def _cat(chunks: list[torch.Tensor]) -> torch.Tensor:
+            return torch.cat(chunks, dim=0) if chunks else torch.empty(0, device=device)
+
+        per_item_extras = {
+            "per_item_recon":     _cat(per_item_recon_chunks),
+            "per_item_group_id":  _cat(per_item_group_chunks),
+            "va_latents":         _cat(va_lat_chunks),
+            "va_params":          _cat(va_par_chunks),
+            "vb_latents":         _cat(vb_lat_chunks),
+            "vb_params":          _cat(vb_par_chunks),
+        }
+        return out, per_item_extras
     return out
 
 
@@ -1054,29 +1120,29 @@ def sample_eval_views(
     seed: int = 0,
     vis_batch_size: int = 0,
 ) -> dict[str, Any]:
-    """Sample one (view_a, view_b) pair per stroke type and embed both views.
+    """Sample one (view_a, view_b) pair per stroke entry and embed both views.
 
-    Uses ``dataset.sample_by_stroke_idx`` so the sampled pair is deterministic
-    given ``seed``; call with the same seed across epochs to keep the same
-    evaluation pair throughout a run.  When ``vis_batch_size > 0`` an extra
-    pool of visualisation targets (disjoint from view A/B) is also drawn per
-    stroke type — useful for building a reconstruction grid whose row count
-    is decoupled from ``num_examples``.
+    One row per stroke *entry* (pipeline spec).  For K>1 entries, a single
+    representative variant is drawn via ``dataset.sample_by_entry_idx`` and
+    all of view A, view B, and the vis pool are slices of that one variant;
+    this reduces to the "one variant per row" case for K==1 entries so the
+    sim / reconstruction grids behave identically to the pre-variant API.
+
+    ``seed`` makes both the variant pick and the within-variant slice
+    deterministic, so the same images reappear every epoch.  When
+    ``vis_batch_size > 0`` an extra pool of visualisation targets (disjoint
+    from view A/B) is drawn from the same variant.
 
     Returns a dict with keys:
-        labels:      list[str]                 — K stroke names
+        labels:      list[str]                 — one name per entry
         va_latents:  (K, E, C, H, W) tensor on ``device``
         va_params:   (K, E, P, 4)              on ``device``
         vb_latents:  (K, E, C, H, W)           on ``device``
         vb_params:   (K, E, P, 4)              on ``device``
         z_a:         (K, cond_dim)             — raw (un-normalised) embeddings
         z_b:         (K, cond_dim)
-        vis_latents: (K, vis_batch_size, C, H, W) on ``device``  [present iff
-                     ``vis_batch_size > 0``]
+        vis_latents: (K, vis_batch_size, C, H, W) on ``device``  [iff vbs > 0]
         vis_params:  (K, vis_batch_size, P, 4)    on ``device``  [ditto]
-
-    The raw latents and parameters are retained so downstream visualisation
-    (e.g. reconstruction grid) can reuse them without re-sampling.
     """
     for m in [stroke_embedder, image_embedder, example_learner]:
         m.eval()
@@ -1087,7 +1153,7 @@ def sample_eval_views(
     labels: list[str] = []
 
     for k, ds in enumerate(dataset.config.stroke_datasets):
-        va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_stroke_idx(
+        va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_entry_idx(
             k, seed=seed, vis_batch_size=vis_batch_size,
         )
         va_lat_list.append(va_lat.to(device))
@@ -1097,7 +1163,7 @@ def sample_eval_views(
         if vis_batch_size > 0:
             vis_lat_list.append(vis_lat.to(device))
             vis_par_list.append(vis_par.to(device))
-        labels.append(ds.config.stroke_name)
+        labels.append(ds.config.name)
 
     va_latents = torch.stack(va_lat_list, dim=0)  # (K, E, C, H, W)
     va_params  = torch.stack(va_par_list, dim=0)  # (K, E, P, 4)
@@ -1205,17 +1271,16 @@ def reconstruction_grid_figure(
     eval_views: dict[str, Any],
     title: str = "Cross-view reconstruction",
 ) -> Figure:
-    """Build a (2N)×K figure of originals + reconstructions per stroke type.
+    """Build a K×(2N) figure: rows = datasets, cols = [gt (N) | render (N)].
 
     Reads the visualisation pool from ``eval_views["vis_latents"]`` /
     ``eval_views["vis_params"]`` (shape ``(K, N, ...)``), which is disjoint
     from view A / view B so the reconstruction targets are not re-used as
     conditioning examples.  For each stroke type k we condition the renderer
-    on ``z_a[k]`` and reconstruct all N visualisation examples.  Rows are
-    grouped in (original, recon) pairs per example: row 0 = original 0, row 1
-    = recon 0, row 2 = original 1, row 3 = recon 1, … The grid is
-    deterministic given the seed used when the ``eval_views`` dict was
-    produced, so the same images appear across epochs.
+    on ``z_a[k]`` and reconstruct all N visualisation examples.  Layout
+    mirrors the per-dataset rank grids in the notebook: one row per dataset,
+    left half is ground truth, right half is the render conditioned on the
+    same variant's z_a.  Deterministic given the ``eval_views`` seed.
     """
     for m in [stroke_embedder, renderer]:
         m.eval()
@@ -1234,9 +1299,6 @@ def reconstruction_grid_figure(
 
     K, N = vis_latents.shape[:2]
 
-    # Render N examples per stroke type.  Flatten (K, N) to (K*N,) for one
-    # renderer call; each of the N examples within a stroke is conditioned
-    # on the same z_a[k] (broadcast across the N axis).
     target_lat = vis_latents.reshape(K * N, *vis_latents.shape[2:])  # (K*N, C, H, W)
     target_par = vis_params.reshape(K * N, *vis_params.shape[2:])    # (K*N, P, 4)
     cond_flat  = z_a.unsqueeze(1).expand(-1, N, -1).reshape(K * N, -1)   # (K*N, D)
@@ -1244,30 +1306,197 @@ def reconstruction_grid_figure(
     stroke_tokens = stroke_embedder(target_par)                # (K*N, T, D)
     pred_lat = renderer(stroke_tokens, cond=cond_flat)         # (K*N, C, H, W)
 
-    # Decode via VAE to RGB in [0, 1], then reshape back to (K, N, H, W, 3).
     gt_rgb   = vae_decode(vae, target_lat).detach().cpu().clamp(0, 1)    # (K*N, 3, H, W)
-    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)      # (K*N, 3, H, W)
+    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)
     gt_np   = gt_rgb.permute(0, 2, 3, 1).reshape(K, N, *gt_rgb.shape[2:], 3).numpy()
     pred_np = pred_rgb.permute(0, 2, 3, 1).reshape(K, N, *pred_rgb.shape[2:], 3).numpy()
 
-    fig = Figure(figsize=(max(4, K * 1.6), 1.8 * 2 * N + 0.4))
+    fig = Figure(figsize=(max(4, 2 * N * 1.6 + 2.2), max(2, K * 1.8) + 0.4))
     FigureCanvasAgg(fig)
-    axes = fig.subplots(2 * N, K, squeeze=False)
+    axes = fig.subplots(K, 2 * N, squeeze=False)
 
-    for n in range(N):
-        row_gt, row_pred = 2 * n, 2 * n + 1
-        for k in range(K):
-            ax_gt   = axes[row_gt, k]
-            ax_pred = axes[row_pred, k]
+    for k in range(K):
+        for n in range(N):
+            ax_gt   = axes[k, n]
+            ax_pred = axes[k, n + N]
             ax_gt.imshow(gt_np[k, n])
             ax_pred.imshow(pred_np[k, n])
-            if n == 0:
-                ax_gt.set_title(labels[k], fontsize=8)
             for ax in (ax_gt, ax_pred):
                 ax.set_xticks([])
                 ax.set_yticks([])
-        axes[row_gt, 0].set_ylabel(f"orig {n}", fontsize=9)
-        axes[row_pred, 0].set_ylabel(f"recon {n}", fontsize=9)
+        axes[k, 0].set_ylabel(
+            labels[k], fontsize=8, rotation=0, ha="right", va="center", labelpad=2,
+        )
+
+    for n in range(N):
+        axes[0, n].set_title("gt" if n == 0 else "", fontsize=9)
+        axes[0, n + N].set_title("render" if n == 0 else "", fontsize=9)
+
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Per-dataset / rank-based eval diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _mean_median(x: torch.Tensor) -> dict[str, float]:
+    """Return mean/median for a 1-D tensor.
+
+    Empty input yields NaNs — so downstream wandb tables don't silently
+    drop rows for datasets that happened to receive zero items this epoch
+    (e.g. a weight-zeroed entry in the ranged dataloader).
+    """
+    if x.numel() == 0:
+        nan = float("nan")
+        return {"mean": nan, "median": nan}
+    xf = x.float().cpu()
+    return {
+        "mean":   float(xf.mean().item()),
+        "median": float(xf.median().item()),
+    }
+
+
+def per_dataset_recon_diagnostics(
+    dataset: ContrastiveDataset,
+    per_item_recon: torch.Tensor,     # (N,)
+    per_item_group_id: torch.Tensor,  # (N,) int
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Split per-item recon losses by entry_idx; compute mean + median.
+
+    Returns:
+        global_metrics: dict with ``loss_recon_mean`` / ``loss_recon_median``.
+            Global ``loss_recon`` is already in ``evaluate()``'s scalar dict;
+            the median here is the additional distributional summary.
+        rows: one dict per entry_idx with keys
+            ``dataset``, ``n_items``, ``loss_recon_{mean,median}``.
+            Suitable for direct insertion into a ``wandb.Table``.
+    """
+    global_metrics = {
+        f"loss_recon_{k}": v for k, v in _mean_median(per_item_recon).items()
+    }
+
+    entry_idx = dataset.group_ids_to_entry_idx(per_item_group_id).cpu()
+    recon_cpu = per_item_recon.detach().cpu()
+
+    rows: list[dict[str, Any]] = []
+    for i, ds in enumerate(dataset.config.stroke_datasets):
+        mask = entry_idx == i
+        sub = recon_cpu[mask]
+        q = _mean_median(sub)
+        rows.append({
+            "dataset": ds.config.name,
+            "n_items": int(sub.numel()),
+            "loss_recon_mean":   q["mean"],
+            "loss_recon_median": q["median"],
+        })
+    return global_metrics, rows
+
+
+@torch.no_grad()
+def reconstruction_grid_by_rank_figure(
+    stroke_embedder: nn.Module,
+    image_embedder: nn.Module,
+    example_learner: nn.Module,
+    renderer: nn.Module,
+    vae: Any,
+    dataset: ContrastiveDataset,
+    per_item: dict[str, torch.Tensor],
+    device: torch.device,
+    k_per_rank: int = 3,
+    random_seed: int = 0,
+    title: str = "Reconstruction by rank",
+) -> Figure:
+    """Best / random / worst reconstruction grid, selected by per-item loss.
+
+    ``per_item`` is the dict returned by ``evaluate(..., return_per_item=True)``
+    (optionally after an ``accelerator.gather`` across ranks): keys
+    ``per_item_recon``, ``per_item_group_id``, ``va_latents``, ``va_params``,
+    ``vb_latents``, ``vb_params``.
+
+    Produces a ``(3*2) × k_per_rank`` grid:
+        rows 0/1: best  — GT / recon (lowest per-anchor recon loss)
+        rows 2/3: random — GT / recon (re-sampled via ``random_seed``)
+        rows 4/5: worst — GT / recon (highest per-anchor recon loss)
+    """
+    for m in [stroke_embedder, image_embedder, example_learner, renderer]:
+        m.eval()
+
+    losses_cpu = per_item["per_item_recon"].detach().cpu()
+    groups_cpu = per_item["per_item_group_id"].detach().cpu()
+    N = losses_cpu.numel()
+    if N == 0:
+        fig = Figure(figsize=(4, 2))
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(1, 1, 1)
+        ax.text(0.5, 0.5, "(no eval items)", ha="center", va="center")
+        ax.set_axis_off()
+        return fig
+    k = max(1, min(k_per_rank, N))
+
+    order = torch.argsort(losses_cpu)
+    best_idx  = order[:k]
+    worst_idx = order[-k:].flip(0)  # worst-first
+    rand_gen = torch.Generator().manual_seed(random_seed)
+    rand_idx = torch.randperm(N, generator=rand_gen)[:k]
+
+    sections: list[tuple[str, torch.Tensor]] = [
+        ("best",   best_idx),
+        ("random", rand_idx),
+        ("worst",  worst_idx),
+    ]
+    all_idx = torch.cat([idx for _, idx in sections], dim=0)
+
+    va_latents = per_item["va_latents"][all_idx].to(device)  # (M, E, C, H, W)
+    va_params  = per_item["va_params"][all_idx].to(device)
+    vb_latents = per_item["vb_latents"][all_idx].to(device)
+    vb_params  = per_item["vb_params"][all_idx].to(device)
+
+    z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
+                      va_latents, va_params)              # (M, D)
+    pred_b, gt_b = _reconstruct_cross_view(
+        stroke_embedder, renderer, z_a, vb_params, vb_latents,
+    )  # (M*E, C, H, W)
+
+    M, E = vb_latents.shape[:2]
+    pred_be = pred_b.view(M, E, *pred_b.shape[1:])
+    gt_be   = gt_b.view(M, E, *gt_b.shape[1:])
+
+    # Show the first of E targets per item — per-anchor loss is already
+    # averaged over E, so single-view plotting preserves the ordering.
+    gt_rgb   = vae_decode(vae, gt_be[:, 0]).detach().cpu().clamp(0, 1)
+    pred_rgb = vae_decode(vae, pred_be[:, 0]).detach().cpu().clamp(0, 1)
+    gt_np    = gt_rgb.permute(0, 2, 3, 1).numpy()
+    pred_np  = pred_rgb.permute(0, 2, 3, 1).numpy()
+
+    fig = Figure(figsize=(max(4, k * 1.8), 1.8 * 2 * len(sections) + 0.4))
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2 * len(sections), k, squeeze=False)
+
+    cursor = 0
+    for s, (label, idx_t) in enumerate(sections):
+        row_gt, row_pred = 2 * s, 2 * s + 1
+        for j in range(k):
+            flat = cursor + j
+            ax_gt, ax_pred = axes[row_gt, j], axes[row_pred, j]
+            ax_gt.imshow(gt_np[flat])
+            ax_pred.imshow(pred_np[flat])
+            item_idx = int(idx_t[j].item())
+            loss_val = float(losses_cpu[item_idx].item())
+            gid = int(groups_cpu[item_idx].item())
+            try:
+                glabel = dataset.group_label(gid)
+            except Exception:
+                glabel = f"gid={gid}"
+            ax_gt.set_title(f"{glabel}\nL={loss_val:.4f}", fontsize=7)
+            for ax in (ax_gt, ax_pred):
+                ax.set_xticks([])
+                ax.set_yticks([])
+        axes[row_gt, 0].set_ylabel(f"{label}\norig", fontsize=9)
+        axes[row_pred, 0].set_ylabel(f"{label}\nrecon", fontsize=9)
+        cursor += k
 
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
