@@ -1271,17 +1271,16 @@ def reconstruction_grid_figure(
     eval_views: dict[str, Any],
     title: str = "Cross-view reconstruction",
 ) -> Figure:
-    """Build a (2N)×K figure of originals + reconstructions per stroke type.
+    """Build a K×(2N) figure: rows = datasets, cols = [gt (N) | render (N)].
 
     Reads the visualisation pool from ``eval_views["vis_latents"]`` /
     ``eval_views["vis_params"]`` (shape ``(K, N, ...)``), which is disjoint
     from view A / view B so the reconstruction targets are not re-used as
     conditioning examples.  For each stroke type k we condition the renderer
-    on ``z_a[k]`` and reconstruct all N visualisation examples.  Rows are
-    grouped in (original, recon) pairs per example: row 0 = original 0, row 1
-    = recon 0, row 2 = original 1, row 3 = recon 1, … The grid is
-    deterministic given the seed used when the ``eval_views`` dict was
-    produced, so the same images appear across epochs.
+    on ``z_a[k]`` and reconstruct all N visualisation examples.  Layout
+    mirrors the per-dataset rank grids in the notebook: one row per dataset,
+    left half is ground truth, right half is the render conditioned on the
+    same variant's z_a.  Deterministic given the ``eval_views`` seed.
     """
     for m in [stroke_embedder, renderer]:
         m.eval()
@@ -1300,9 +1299,6 @@ def reconstruction_grid_figure(
 
     K, N = vis_latents.shape[:2]
 
-    # Render N examples per stroke type.  Flatten (K, N) to (K*N,) for one
-    # renderer call; each of the N examples within a stroke is conditioned
-    # on the same z_a[k] (broadcast across the N axis).
     target_lat = vis_latents.reshape(K * N, *vis_latents.shape[2:])  # (K*N, C, H, W)
     target_par = vis_params.reshape(K * N, *vis_params.shape[2:])    # (K*N, P, 4)
     cond_flat  = z_a.unsqueeze(1).expand(-1, N, -1).reshape(K * N, -1)   # (K*N, D)
@@ -1310,30 +1306,31 @@ def reconstruction_grid_figure(
     stroke_tokens = stroke_embedder(target_par)                # (K*N, T, D)
     pred_lat = renderer(stroke_tokens, cond=cond_flat)         # (K*N, C, H, W)
 
-    # Decode via VAE to RGB in [0, 1], then reshape back to (K, N, H, W, 3).
     gt_rgb   = vae_decode(vae, target_lat).detach().cpu().clamp(0, 1)    # (K*N, 3, H, W)
-    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)      # (K*N, 3, H, W)
+    pred_rgb = vae_decode(vae, pred_lat).detach().cpu().clamp(0, 1)
     gt_np   = gt_rgb.permute(0, 2, 3, 1).reshape(K, N, *gt_rgb.shape[2:], 3).numpy()
     pred_np = pred_rgb.permute(0, 2, 3, 1).reshape(K, N, *pred_rgb.shape[2:], 3).numpy()
 
-    fig = Figure(figsize=(max(4, K * 1.6), 1.8 * 2 * N + 0.4))
+    fig = Figure(figsize=(max(4, 2 * N * 1.6 + 2.2), max(2, K * 1.8) + 0.4))
     FigureCanvasAgg(fig)
-    axes = fig.subplots(2 * N, K, squeeze=False)
+    axes = fig.subplots(K, 2 * N, squeeze=False)
 
-    for n in range(N):
-        row_gt, row_pred = 2 * n, 2 * n + 1
-        for k in range(K):
-            ax_gt   = axes[row_gt, k]
-            ax_pred = axes[row_pred, k]
+    for k in range(K):
+        for n in range(N):
+            ax_gt   = axes[k, n]
+            ax_pred = axes[k, n + N]
             ax_gt.imshow(gt_np[k, n])
             ax_pred.imshow(pred_np[k, n])
-            if n == 0:
-                ax_gt.set_title(labels[k], fontsize=8)
             for ax in (ax_gt, ax_pred):
                 ax.set_xticks([])
                 ax.set_yticks([])
-        axes[row_gt, 0].set_ylabel(f"orig {n}", fontsize=9)
-        axes[row_pred, 0].set_ylabel(f"recon {n}", fontsize=9)
+        axes[k, 0].set_ylabel(
+            labels[k], fontsize=8, rotation=0, ha="right", va="center", labelpad=2,
+        )
+
+    for n in range(N):
+        axes[0, n].set_title("gt" if n == 0 else "", fontsize=9)
+        axes[0, n + N].set_title("render" if n == 0 else "", fontsize=9)
 
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
