@@ -20,7 +20,7 @@ from src.strokes_v2 import (
     get_image_embedder_class,
     vae_decode,
 )
-from src.strokes_v2.variant_dataset import VariantDataset
+from src.strokes_v2.stroke_dataset import StrokeDataset
 
 from .config import ContrastiveConfig
 from .dataset import ContrastiveDataset, ContrastiveDatasetConfig
@@ -31,8 +31,8 @@ LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 # Dataset
 # ---------------------------------------------------------------------------
 
-def _split_range(ds: VariantDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Train/test range for one variant dataset.
+def _split_range(ds: StrokeDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Train/test range for one stroke dataset.
 
     Axis depends on ``num_variants``: K>1 splits on the variant axis, K==1
     splits on the example axis within the single variant.  See the
@@ -57,34 +57,34 @@ def setup_datasets(
     batch_size: int | None = None,
     seed_hash: int | None = None,
 ) -> tuple[ContrastiveDataset, DataLoader, DataLoader]:
-    """Load variant datasets and build separate train/test ContrastiveDataLoaders.
+    """Load stroke datasets and build separate train/test ContrastiveDataLoaders.
 
     ``seed_hash`` should be set to ``accelerator.process_index`` in multi-GPU
     runs so that each process generates distinct data for the same item
     indices.
 
-    Variant datasets are kept on CPU so that DataLoader workers can sample in
+    Stroke datasets are kept on CPU so that DataLoader workers can sample in
     parallel without touching CUDA (forked workers can't easily share a CUDA
     context), and so that the per-step H→D transfer is a single pinned async
     copy rather than many tiny implicit index-tensor transfers.
     """
     cpu = torch.device("cpu")
-    variant_datasets = [
-        VariantDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
+    stroke_datasets = [
+        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.stroke_dataset_dirs
     ]
 
     frac = cfg.training.stroke_train_fraction
     train_ranges: list[tuple[int, int]] = []
     test_ranges: list[tuple[int, int]] = []
-    for i, ds in enumerate(variant_datasets):
+    for i, ds in enumerate(stroke_datasets):
         tr, te = _split_range(ds, frac)
         train_ranges.append(tr)
         test_ranges.append(te)
         K = ds.config.num_variants
         axis = "variants" if K > 1 else "examples"
         logger.info(
-            f"  variant_datasets[{i}] ({ds.config.pipeline_spec}): "
+            f"  stroke_datasets[{i}] ({ds.config.name}): "
             f"K={K}, E={ds.config.examples_per_variant} | "
             f"{tr[1] - tr[0]} train / {te[1] - te[0]} test ({axis}-axis split, "
             f"fraction={frac})"
@@ -93,7 +93,7 @@ def setup_datasets(
     weights = cfg.stroke_weights if cfg.stroke_weights else None
 
     common = dict(
-        variant_datasets=variant_datasets,
+        stroke_datasets=stroke_datasets,
         num_examples=cfg.num_examples,
         max_num_params=cfg.max_num_params,
         augments=cfg.augments,
@@ -159,7 +159,7 @@ def setup_unseen_loader(
 
     cpu = torch.device("cpu")
     unseen_datasets = [
-        VariantDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
+        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
         for d in cfg.unseen_stroke_dataset_dirs
     ]
     total_groups = sum(ds.config.num_variants for ds in unseen_datasets)
@@ -173,7 +173,7 @@ def setup_unseen_loader(
 
     unseen_weights = cfg.unseen_stroke_weights if cfg.unseen_stroke_weights else None
     dataset_cfg = ContrastiveDatasetConfig(
-        variant_datasets=unseen_datasets,
+        stroke_datasets=unseen_datasets,
         num_examples=cfg.num_examples,
         max_num_params=cfg.max_num_params,
         length=cfg.training.test_size,
@@ -201,18 +201,18 @@ def setup_unseen_loader(
 
 def setup_models(
     cfg: ContrastiveConfig,
-    variant_datasets: list[VariantDataset],
+    stroke_datasets: list[StrokeDataset],
     logger: logging.Logger,
     device: torch.device,
 ) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
     """Build all four models from config with randomly initialised weights.
 
     Injected fields (not required in the user-facing config dicts):
-      stroke_embedder : num_stroke_params — from first variant dataset's num_params
+      stroke_embedder : num_stroke_params — from first stroke dataset's num_params
       stroke_renderer : embedding_dim / image_size / image_channels /
                         num_stroke_tokens / cond_dim — all derived below
     """
-    ref_ds = variant_datasets[0]
+    ref_ds = stroke_datasets[0]
     num_stroke_params = ref_ds.num_params
     latent_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
 
@@ -1090,7 +1090,7 @@ def sample_eval_views(
     from view A/B) is drawn from the same variant.
 
     Returns a dict with keys:
-        labels:      list[str]                 — one pipeline_spec per entry
+        labels:      list[str]                 — one name per entry
         va_latents:  (K, E, C, H, W) tensor on ``device``
         va_params:   (K, E, P, 4)              on ``device``
         vb_latents:  (K, E, C, H, W)           on ``device``
@@ -1108,7 +1108,7 @@ def sample_eval_views(
     vis_lat_list, vis_par_list = [], []
     labels: list[str] = []
 
-    for k, ds in enumerate(dataset.config.variant_datasets):
+    for k, ds in enumerate(dataset.config.stroke_datasets):
         va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_entry_idx(
             k, seed=seed, vis_batch_size=vis_batch_size,
         )
@@ -1119,7 +1119,7 @@ def sample_eval_views(
         if vis_batch_size > 0:
             vis_lat_list.append(vis_lat.to(device))
             vis_par_list.append(vis_par.to(device))
-        labels.append(ds.config.pipeline_spec)
+        labels.append(ds.config.name)
 
     va_latents = torch.stack(va_lat_list, dim=0)  # (K, E, C, H, W)
     va_params  = torch.stack(va_par_list, dim=0)  # (K, E, P, 4)

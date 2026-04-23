@@ -17,6 +17,17 @@ class StrokeParameter(ABC):
         """Return a (4,) float tensor: [type_label, data0, data1, data2]."""
         raise NotImplementedError
 
+    def to_fixed_arg(self) -> str:
+        """Stringify the value in ``fixed(slot=<this>)`` notation.
+
+        Must round-trip through ``pipeline._parse_value`` (scalar or
+        parenthesised float tuple).  Subclasses that can appear in a
+        ``VariantState.fixed_slots`` must override.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support fixed-arg stringification."
+        )
+
     @classmethod
     @abstractmethod
     def from_tensor_row(cls, row: torch.Tensor) -> "StrokeParameter":
@@ -98,6 +109,9 @@ class Position(StrokeParameter):
     def scale(self, canvas_size: float) -> tuple[float, float]:
         return self.x * canvas_size, self.y * canvas_size
 
+    def to_fixed_arg(self) -> str:
+        return f"({self.x:.2f}, {self.y:.2f})"
+
     def __str__(self) -> str:
         return f"Position(x={self.x:.2f}, y={self.y:.2f})"
 
@@ -135,6 +149,9 @@ class Color(StrokeParameter):
 
     def to_rgb_hex(self) -> str:
         return f"rgb({int(256*self.r)}, {int(256*self.g)}, {int(256*self.b)})"
+
+    def to_fixed_arg(self) -> str:
+        return f"({self.r:.2f}, {self.g:.2f}, {self.b:.2f})"
 
     def __str__(self) -> str:
         return f"Color(r={self.r:.2f}, g={self.g:.2f}, b={self.b:.2f})"
@@ -183,6 +200,9 @@ class Length(StrokeParameter):
 
     def __truediv__(self, other: float) -> "Length":
         return Length(value=(self.value / other))
+
+    def to_fixed_arg(self) -> str:
+        return f"{self.value:.2f}"
 
     def __str__(self) -> str:
         return f"Length(value={self.value:.2f})"
@@ -246,6 +266,9 @@ class Angle(StrokeParameter):
             raise ValueError(f"Angle requires 1 value, got {len(values)}.")
         return cls(value=values[0])
 
+    def to_fixed_arg(self) -> str:
+        return f"{self.value:.2f}"
+
     def __str__(self) -> str:
         return f"Angle(value={self.value:.2f})"
 
@@ -281,6 +304,9 @@ class Special(StrokeParameter):
         if len(values) != 1:
             raise ValueError(f"Special requires 1 value, got {len(values)}.")
         return cls(value=values[0])
+
+    def to_fixed_arg(self) -> str:
+        return f"{self.value:.2f}"
 
     def __str__(self) -> str:
         return f"Special(value={self.value:.2f})"

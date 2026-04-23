@@ -200,6 +200,24 @@ class VariantState:
     """
     fixed_slots: dict[str, StrokeParameter]
 
+    def format_label(self, stroke_name: str, stroke_cls: type[Stroke]) -> str:
+        """Fully-resolved pipeline-spec-style label, e.g.
+        ``"circle+fixed(radius=0.42, rotation=0.13)"``.
+
+        Slots are emitted in the stroke class's declaration order so the
+        string is deterministic.  With no fixed slots the label is just
+        ``stroke_name``.
+        """
+        if not self.fixed_slots:
+            return stroke_name
+        ordered = [
+            (name, self.fixed_slots[name])
+            for name in stroke_cls._field_annotations
+            if name in self.fixed_slots
+        ]
+        args = ", ".join(f"{name}={p.to_fixed_arg()}" for name, p in ordered)
+        return f"{stroke_name}+fixed({args})"
+
     def apply_to_stroke(self, stroke: Stroke) -> tuple[Stroke, list[StrokeParameter]]:
         """Return ``(full_stroke, model_params)`` for one pool example.
 

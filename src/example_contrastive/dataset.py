@@ -24,13 +24,13 @@ from torch.utils.data import Dataset
 
 import src.strokes_v2.augments  # noqa: F401 — registers all augments (Pad, Permute, …)
 from src.strokes_v2.augment import build_augment
-from src.strokes_v2.variant_dataset import VariantDataset
+from src.strokes_v2.stroke_dataset import StrokeDataset
 
 
 class ContrastiveDatasetConfig(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
-    variant_datasets: list[VariantDataset]
+    stroke_datasets: list[StrokeDataset]
     num_examples: int
     max_num_params: int
     length: int
@@ -55,13 +55,13 @@ class ContrastiveDatasetConfig(BaseModel):
     def _validate(self):
         if self.num_examples < 1:
             raise ValueError(f"num_examples must be >= 1, got {self.num_examples}")
-        if not self.variant_datasets:
-            raise ValueError("variant_datasets must be non-empty.")
+        if not self.stroke_datasets:
+            raise ValueError("stroke_datasets must be non-empty.")
         if self.stroke_ranges is not None:
-            if len(self.stroke_ranges) != len(self.variant_datasets):
+            if len(self.stroke_ranges) != len(self.stroke_datasets):
                 raise ValueError(
                     f"stroke_ranges length ({len(self.stroke_ranges)}) must match "
-                    f"variant_datasets length ({len(self.variant_datasets)})."
+                    f"stroke_datasets length ({len(self.stroke_datasets)})."
                 )
             for i, (start, end) in enumerate(self.stroke_ranges):
                 if start < 0 or end <= start:
@@ -70,17 +70,17 @@ class ContrastiveDatasetConfig(BaseModel):
                         f"require 0 <= start < end."
                     )
         if self.stroke_weights is not None:
-            if len(self.stroke_weights) != len(self.variant_datasets):
+            if len(self.stroke_weights) != len(self.stroke_datasets):
                 raise ValueError(
                     f"stroke_weights length ({len(self.stroke_weights)}) must match "
-                    f"variant_datasets length ({len(self.variant_datasets)})."
+                    f"stroke_datasets length ({len(self.stroke_datasets)})."
                 )
             if any(w < 0 for w in self.stroke_weights):
                 raise ValueError("stroke_weights must all be non-negative.")
         return self
 
 
-def _entry_is_variant_axis(ds: VariantDataset) -> bool:
+def _entry_is_variant_axis(ds: StrokeDataset) -> bool:
     """True iff dataset ``ds`` uses variant-axis splitting (K > 1)."""
     return ds.config.num_variants > 1
 
@@ -117,22 +117,22 @@ class ContrastiveDataset(Dataset):
 
         # Per-entry sanity checks.
         needed = 2 * config.num_examples
-        for i, ds in enumerate(config.variant_datasets):
+        for i, ds in enumerate(config.stroke_datasets):
             if not ds.has_latents:
                 raise ValueError(
-                    f"variant_datasets[{i}] ({_ds_name(ds)}) has no latents loaded. "
+                    f"stroke_datasets[{i}] ({_ds_name(ds)}) has no latents loaded. "
                     f"Load with mode='latents' or mode='all'."
                 )
             if ds.num_params > config.max_num_params:
                 raise ValueError(
-                    f"variant_datasets[{i}] ({_ds_name(ds)}) has num_params="
+                    f"stroke_datasets[{i}] ({_ds_name(ds)}) has num_params="
                     f"{ds.num_params} which exceeds max_num_params={config.max_num_params}."
                 )
             pool = self._entry_pool_size(i)
             if pool < needed:
                 axis = "variants" if _entry_is_variant_axis(ds) else "examples"
                 raise ValueError(
-                    f"variant_datasets[{i}] ({_ds_name(ds)}) has in-scope pool size "
+                    f"stroke_datasets[{i}] ({_ds_name(ds)}) has in-scope pool size "
                     f"{pool} ({axis}-axis) which is less than 2 * num_examples = {needed}. "
                     f"Reduce num_examples or grow the dataset / range."
                 )
@@ -142,7 +142,7 @@ class ContrastiveDataset(Dataset):
         # to one id, matching the old "stroke type == one group" semantics.
         self._label_offsets: list[int] = []
         offset = 0
-        for ds in config.variant_datasets:
+        for ds in config.stroke_datasets:
             self._label_offsets.append(offset)
             offset += ds.config.num_variants
         self._num_groups = offset
@@ -161,7 +161,7 @@ class ContrastiveDataset(Dataset):
             self._stroke_weights = torch.tensor(config.stroke_weights, dtype=torch.float32)
         else:
             self._stroke_weights = torch.ones(
-                len(config.variant_datasets), dtype=torch.float32,
+                len(config.stroke_datasets), dtype=torch.float32,
             )
 
         self._augments = self._build_augments(epoch)
@@ -174,7 +174,7 @@ class ContrastiveDataset(Dataset):
         logger.info(
             f"ContrastiveDataset ready: {config.length} data points, "
             f"{config.num_examples} examples per view (2 views), "
-            f"{len(config.variant_datasets)} dataset(s), "
+            f"{len(config.stroke_datasets)} dataset(s), "
             f"{self._num_groups} contrastive group(s), "
             f"weights={weights_str}, "
             f"max_num_params={config.max_num_params}, "
@@ -207,14 +207,14 @@ class ContrastiveDataset(Dataset):
     def group_label(self, group_id: int) -> str:
         """Human-readable label for a contrastive group.
 
-        ``"pipeline_spec"`` for single-variant entries; ``"pipeline_spec v=N"``
-        for multi-variant entries, where N is the variant index within the
-        dataset.
+        Returns the variant's fully-resolved pipeline-spec label (see
+        ``StrokeDataset.variant_label``).  For single-variant entries this
+        equals the dataset ``name``; for multi-variant entries it includes
+        the concrete ``fixed(...)`` values (e.g.
+        ``"circle+fixed(radius=0.42)"``).
         """
         entry_idx, variant_idx = self.decode_group_id(group_id)
-        ds = self.config.variant_datasets[entry_idx]
-        spec = ds.config.pipeline_spec
-        return spec if ds.config.num_variants == 1 else f"{spec} v={variant_idx}"
+        return self.config.stroke_datasets[entry_idx].variant_label(variant_idx)
 
     def _entry_pool_size(self, entry_idx: int) -> int:
         """In-scope pool size for the sanity check on entry ``entry_idx``.
@@ -223,7 +223,7 @@ class ContrastiveDataset(Dataset):
         examples, of which 2*num_examples are drawn).  For K==1 this is
         "#examples in range" within the single variant.
         """
-        ds = self.config.variant_datasets[entry_idx]
+        ds = self.config.stroke_datasets[entry_idx]
         K = ds.config.num_variants
         E = ds.config.examples_per_variant
         rng = self.config.stroke_ranges
@@ -275,7 +275,7 @@ class ContrastiveDataset(Dataset):
         pool.  Handles the K>1 (variant-axis range) and K==1 (example-axis
         range) cases uniformly.
         """
-        ds = self.config.variant_datasets[entry_idx]
+        ds = self.config.stroke_datasets[entry_idx]
         K = ds.config.num_variants
         rng_cfg = self.config.stroke_ranges
 
@@ -336,9 +336,9 @@ class ContrastiveDataset(Dataset):
             entry_idx, rng, n_draw=n,
         )
         if perm.shape[0] < n:
-            ds = self.config.variant_datasets[entry_idx]
+            ds = self.config.stroke_datasets[entry_idx]
             raise ValueError(
-                f"sample_by_entry_idx: variant_datasets[{entry_idx}] "
+                f"sample_by_entry_idx: stroke_datasets[{entry_idx}] "
                 f"({_ds_name(ds)}) in-scope pool size {perm.shape[0]} "
                 f"< 2 * num_examples + vis_batch_size = {n}."
             )
@@ -409,5 +409,5 @@ class ContrastiveDataset(Dataset):
         )
 
 
-def _ds_name(ds: VariantDataset) -> str:
-    return f"pipeline_spec='{ds.config.pipeline_spec}'"
+def _ds_name(ds: StrokeDataset) -> str:
+    return f"name='{ds.config.name}'"

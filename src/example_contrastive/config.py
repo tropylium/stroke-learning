@@ -6,11 +6,10 @@ from pydantic import BaseModel, Field, model_validator
 class StrokeEntry(BaseModel):
     """Per-stroke metadata in ``strokes`` / ``unseen_strokes``.
 
-    Under the hood every stroke is backed by a ``VariantDataset`` — a plain
-    stroke like ``circle`` is a degenerate 1-variant pipeline — but the
-    user-facing config still calls them strokes.  ``name`` is the pipeline
-    spec string (e.g. ``circle+fixed(radius)``), which also serves as the
-    directory name under ``variants/``.  YAML accepts either the dict form
+    Under the hood every stroke is backed by a ``StrokeDataset`` — a plain
+    stroke like ``circle`` is a degenerate 1-variant pipeline.  ``name`` is the
+    pipeline spec string (e.g. ``circle+fixed(radius)``), which also serves as
+    the directory name under ``strokes/``.  YAML accepts either the dict form
     (``{name: circle+fixed(radius), weight: 2}``) or the string shorthand
     (``circle+fixed(radius)``).
     """
@@ -51,7 +50,7 @@ class ContrastiveTrainingConfig(BaseModel):
 
     compile: bool = False
 
-    # DataLoader worker count.  The variant datasets live on CPU (see setup.py)
+    # DataLoader worker count.  The stroke datasets live on CPU (see setup.py)
     # so __getitem__ is pure-CPU work and benefits from parallel workers.
     num_workers: int = 2
 
@@ -63,7 +62,7 @@ class ContrastiveTrainingConfig(BaseModel):
     profile: bool = False
 
     # Fraction of each dataset reserved for training.  Axis depends on the
-    # underlying variant dataset: K>1 splits on the variant axis, K=1 splits
+    # underlying stroke dataset: K>1 splits on the variant axis, K=1 splits
     # on the example axis within the single variant.  See
     # ``setup_datasets`` for the full dispatch.
     stroke_train_fraction: float = 0.9
@@ -99,7 +98,7 @@ class ContrastiveConfig(BaseModel):
 
     # Stroke catalogue.  Each entry is a ``StrokeEntry``; string shorthand
     # ``- circle+fixed(radius)`` is accepted and normalised.  Every entry is
-    # resolved to a ``VariantDataset`` on disk (``variants/<name>/``); a
+    # resolved to a ``StrokeDataset`` on disk (``strokes/<name>/``); a
     # plain stroke like ``- circle`` is a degenerate 1-variant pipeline.
     strokes: list[StrokeEntry] = []
 
@@ -148,11 +147,11 @@ class ContrastiveConfig(BaseModel):
 
     @property
     def stroke_dataset_dirs(self) -> list[str]:
-        return [f"variants/{s.name}" for s in self.strokes]
+        return [f"strokes/{s.name}" for s in self.strokes]
 
     @property
     def unseen_stroke_dataset_dirs(self) -> list[str]:
-        return [f"variants/{s.name}" for s in self.unseen_strokes]
+        return [f"strokes/{s.name}" for s in self.unseen_strokes]
 
     @property
     def stroke_weights(self) -> list[float]:

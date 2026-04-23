@@ -1,6 +1,6 @@
 """Validator behaviour for ContrastiveConfig.strokes / unseen_strokes.
 
-Every stroke entry is backed by a ``VariantDataset`` on disk; the
+Every stroke entry is backed by a ``StrokeDataset`` on disk; the
 user-facing field name remains ``strokes``.
 """
 import pytest
@@ -28,7 +28,7 @@ class TestStrokeSchema:
     def test_string_shorthand(self):
         cfg = _make(strokes=["a", "b"])
         assert cfg.strokes == [StrokeEntry(name="a"), StrokeEntry(name="b")]
-        assert cfg.stroke_dataset_dirs == ["variants/a", "variants/b"]
+        assert cfg.stroke_dataset_dirs == ["strokes/a", "strokes/b"]
         assert cfg.stroke_weights == []  # uniform
 
     def test_dict_form_with_inline_weights(self):
@@ -44,7 +44,7 @@ class TestStrokeSchema:
             strokes=["a", "b"],
             unseen_strokes=[{"name": "u", "weight": 2}, "v"],
         )
-        assert cfg.unseen_stroke_dataset_dirs == ["variants/u", "variants/v"]
+        assert cfg.unseen_stroke_dataset_dirs == ["strokes/u", "strokes/v"]
         assert cfg.unseen_stroke_weights == [2 / 3, 1 / 3]
 
 

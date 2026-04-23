@@ -3,16 +3,28 @@ defaults:
   - override hydra/job_logging: disabled
   - _self_
 
-# Stroke type to generate (registry name, e.g. "circle", "rectangle", "line")
-stroke_name: null
+# Dataset name: stroke class plus optional fixed(...) stage.
+# Uses filesystem-safe format — the name string is also the dataset directory.
+# Examples:
+#   "circle"
+#   "circle+fixed(radius)"
+#   "shape t=square+fixed(center=(0.5,0.5), 1)"
+name: "circle"
 
 # Dataset directory (relative to workspace root or absolute path).
-# Leave as null to auto-derive from stroke_name using the canonical
-# "name,k=v,..." format (e.g. "shape t=square" → "strokes/shape,t=square").
+# Leave as null to auto-derive from name
+# (e.g. "circle+fixed(radius)" → "strokes/circle+fixed(radius)").
 save_dir: null
 
-# Number of samples
-length: 10000
+# Total number of examples to generate.
+# For infinite-variant pipelines, must be divisible by min_examples_per_variant.
+# num_variants is derived as length // examples_per_variant.
+length: 40000
+
+# Minimum pool size per variant.
+# For single-variant pipelines this is ignored; examples_per_variant = length.
+# For infinite-variant pipelines, examples_per_variant = min_examples_per_variant.
+min_examples_per_variant: 20
 
 # Random seed for reproducibility
 seed: 42
@@ -20,18 +32,18 @@ seed: 42
 # Image dimensions (square, pixels)
 image_size: 256
 
-# Shard size — number of examples per shard subdirectory.
+# Shard size — number of examples per shard subdirectory. Must divide `length`
+# and be aligned with `examples_per_variant` (one is a multiple of the other)
+# so shard boundaries never split a variant.
 shard_size: 2000
 
 # HuggingFace model ID for the VAE used to pre-encode images to latents.
-# The encoded latents are saved alongside the dataset and loaded automatically
-# by StrokeDataset when present.
 vae_model_id: "stabilityai/sd-vae-ft-mse"
 
 # Maximum acceptable MSE between the original composited RGB images and the
 # VAE round-trip reconstructions. Encoding fails immediately if any batch
 # exceeds this value.
-reconstruct_error_threshold: 1.0e-4
+reconstruct_error_threshold: 1.0e-3
 
 # Overwrite existing dataset if it already exists
 overwrite: false

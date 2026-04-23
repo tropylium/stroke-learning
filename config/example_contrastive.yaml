@@ -10,8 +10,8 @@ defaults:
 # Optional run name (appended to the run directory timestamp).
 name: ""
 
-# Stroke catalogue (resolved to variants/{name} on disk automatically —
-# every stroke is backed by a VariantDataset, with plain strokes being
+# Stroke catalogue (resolved to strokes/{name} on disk automatically —
+# every stroke is backed by a StrokeDataset (variant-aware), with plain strokes being
 # degenerate 1-variant pipelines).  Each entry is a PipelineSpec string.
 # At least one entry required.
 strokes: []
@@ -127,7 +127,7 @@ training:
   train_size: 9000
   test_size: 1000
 
-  # First ``stroke_train_fraction`` of each variant dataset is used for training;
+  # First ``stroke_train_fraction`` of each stroke dataset is used for training;
   # the rest is strictly reserved for test evaluation.  Split axis depends on
   # ``num_variants``: K>1 splits variants, K=1 splits examples within the
   # single variant.  See ``setup_datasets`` for the dispatch.

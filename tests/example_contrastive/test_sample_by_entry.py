@@ -16,30 +16,30 @@ from src.example_contrastive.dataset import (
     ContrastiveDataset,
     ContrastiveDatasetConfig,
 )
-from src.strokes_v2.variant_dataset import VariantDataset, VariantDatasetConfig
+from src.strokes_v2.stroke_dataset import StrokeDataset, StrokeDatasetConfig
 
 logger = logging.getLogger(__name__)
 
 
-def _build_ds(save_dir: Path, spec: str, num_variants: int, E: int) -> VariantDataset:
+def _build_ds(save_dir: Path, spec: str, num_variants: int, E: int) -> StrokeDataset:
     """Generate + load a tiny variant dataset, then synthesise fake latents.
 
     Tests don't load a VAE, so we generate images only and monkey-patch a
     deterministic latent tensor of the right shape.  Good enough for the
     sample-path smoke checks (no model is actually invoked).
     """
-    cfg = VariantDatasetConfig(
-        pipeline_spec=spec,
+    cfg = StrokeDatasetConfig(
+        name=spec,
         length=num_variants * E,
         min_examples_per_variant=E,
         seed=0,
         image_size=16,
-        shard_size=max(num_variants, 1),
+        shard_size=E,
     )
     save_dir.mkdir(parents=True, exist_ok=True)
-    VariantDataset.generate_and_save(cfg, save_dir, logger)
+    StrokeDataset.generate_and_save(cfg, save_dir, logger)
 
-    ds = VariantDataset.load_from_dir(save_dir, logger, mode="images")
+    ds = StrokeDataset.load_from_dir(save_dir, logger, mode="images")
     # Fake latents keyed by (variant, example) so we can assert that a
     # sampled slice stays within one variant.
     V = len(ds)
@@ -53,19 +53,19 @@ def _build_ds(save_dir: Path, spec: str, num_variants: int, E: int) -> VariantDa
 
 
 @pytest.fixture
-def single_variant_ds(tmp_path) -> VariantDataset:
+def single_variant_ds(tmp_path) -> StrokeDataset:
     return _build_ds(tmp_path / "sv", "circle", num_variants=1, E=10)
 
 
 @pytest.fixture
-def multi_variant_ds(tmp_path) -> VariantDataset:
+def multi_variant_ds(tmp_path) -> StrokeDataset:
     return _build_ds(tmp_path / "mv", "circle+fixed(radius)", num_variants=4, E=10)
 
 
-def _make_contrastive(variant_datasets, *, num_examples=2) -> ContrastiveDataset:
+def _make_contrastive(stroke_datasets, *, num_examples=2) -> ContrastiveDataset:
     return ContrastiveDataset(
         ContrastiveDatasetConfig(
-            variant_datasets=variant_datasets,
+            stroke_datasets=stroke_datasets,
             num_examples=num_examples,
             max_num_params=16,
             length=4,

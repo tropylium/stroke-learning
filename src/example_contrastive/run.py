@@ -276,7 +276,7 @@ class ContrastiveRun:
         unseen_dataset, unseen_loader = setup_unseen_loader(cfg, log, device, batch_size=batch_size)
 
         stroke_embedder, image_embedder, example_learner, renderer = setup_models(
-            cfg, dataset.config.variant_datasets, log, device
+            cfg, dataset.config.stroke_datasets, log, device
         )
 
         vae = _load_vae(cfg, device, log)
