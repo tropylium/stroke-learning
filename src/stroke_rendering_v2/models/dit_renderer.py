@@ -21,9 +21,10 @@ class DiTRendererConfig(StrokeRendererConfig):
       - num_patches = (image_size // patch_size)^2 learned image tokens carry
         spatial content, each augmented with a positional embedding selected by
         pos_embed_type ("learned" or "sincos").
-      - A learned token-type embedding (image vs. stroke) is added to all tokens.
-      - num_layers DiT blocks with adaLN-Zero conditioning on an optional
-        cond_dim signal (stroke program; unused when cond_dim is None).
+      - A learned token-type embedding (image vs. stroke, plus cond when
+        cond_mode='token') is added to all tokens.
+      - num_layers transformer blocks whose conditioning pathway is selected
+        by ``cond_mode`` (see below).
       - Image tokens are extracted, passed through the final layer, and
         unpatchified to the output spatial shape.
 
@@ -42,6 +43,31 @@ class DiTRendererConfig(StrokeRendererConfig):
     # "sincos"  — fixed 2D sinusoidal encoding (no gradient); good prior for
     #             large / variable grids but may under-resolve small ones.
     dropout: float = 0.1  # dropout applied to attention weights and residual paths
+
+    cond_mode: Literal["adaln", "token"] = "adaln"
+    """How the external ``cond`` vector is delivered to the network.
+
+    - ``adaln`` (default, DiT-style): project cond to ``hidden_size`` and
+      drive AdaLN-Zero modulation in every block and the final layer.
+      Pointwise channel-wise modulation shared across all tokens; strong
+      inductive bias for global / low-rank conditioning signals (class,
+      timestep) and the setting used by the original DiT paper.
+    - ``token``: project cond to ``num_cond_tokens`` token(s), prepend them
+      to the input sequence, and switch the blocks + final layer to plain
+      pre-norm transformer form (LayerNorm with elementwise_affine=True, no
+      AdaLN modulation).  Conditioning reaches image tokens via self-attention
+      at every layer, giving a richer gradient path to the conditioning
+      encoder and permitting per-query-token interaction — at the cost of
+      losing AdaLN-Zero's identity-at-init property.
+    """
+
+    num_cond_tokens: int = 1
+    """Number of tokens produced from the cond vector when
+    ``cond_mode=='token'``.  ``cond_proj`` projects ``cond_dim`` →
+    ``num_cond_tokens * hidden_size`` which is reshaped into a
+    (B, num_cond_tokens, hidden_size) token block.  Ignored when
+    ``cond_mode=='adaln'``.
+    """
 
     @model_validator(mode="after")
     def _validate(self):
@@ -62,6 +88,17 @@ class DiTRendererConfig(StrokeRendererConfig):
                 f"vs hidden_size={self.hidden_size}. "
                 f"Set the stroke embedder's proj_dim to {self.hidden_size}."
             )
+        if self.cond_mode == "token":
+            if self.cond_dim is None:
+                raise ValueError(
+                    "cond_mode='token' requires cond_dim to be set "
+                    "(an unconditioned model has no cond vector to turn "
+                    "into a token)."
+                )
+            if self.num_cond_tokens < 1:
+                raise ValueError(
+                    f"num_cond_tokens must be >= 1, got {self.num_cond_tokens}."
+                )
         return self
 
     @property
@@ -81,6 +118,7 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
 
         H = config.hidden_size
         grid_size = config.image_size // config.patch_size
+        use_adaln = config.cond_mode == "adaln"
 
         # ---- Positional embedding for image tokens -----------------------
         if config.pos_embed_type == "learned":
@@ -97,38 +135,53 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         nn.init.trunc_normal_(self.image_tokens, std=0.02)
 
         # ---- Token-type embedding: 0 = image patch, 1 = stroke ----------
-        # Added to every token so each type has a distinct learned bias.
-        self.token_type_embed = nn.Embedding(2, H)
+        # Plus 2 = cond when cond_mode='token'.  Added to every token so each
+        # type has a distinct learned bias.
+        num_token_types = 3 if config.cond_mode == "token" else 2
+        self.token_type_embed = nn.Embedding(num_token_types, H)
 
-        # ---- Optional external adaLN conditioning projection ------------
-        # Used when an outer stroke-program embedding conditions the renderer
-        # (i.e. the example-learning task).  None → zero conditioning vector.
-        self.cond_proj = (
-            nn.Linear(config.cond_dim, H) if config.cond_dim is not None else None
-        )
+        # ---- Optional external conditioning projection ------------------
+        # Used when an outer embedding (e.g. example-learner output) conditions
+        # the renderer.  None → no conditioning pathway.
+        #   adaln mode: project cond_dim → H — a single vector driving AdaLN.
+        #   token mode: project cond_dim → num_cond_tokens * H, reshaped into
+        #               (B, num_cond_tokens, H) tokens prepended to the sequence.
+        if config.cond_dim is not None:
+            cond_out_dim = (
+                H * config.num_cond_tokens if config.cond_mode == "token" else H
+            )
+            self.cond_proj = nn.Linear(config.cond_dim, cond_out_dim)
+        else:
+            self.cond_proj = None
 
         # ---- Transformer body -------------------------------------------
         self.blocks = nn.ModuleList(
             [
-                DiTBlock(H, config.num_heads, config.dropout)
+                DiTBlock(H, config.num_heads, config.dropout, use_adaln=use_adaln)
                 for _ in range(config.num_layers)
             ]
         )
 
         # ---- Final layer ------------------------------------------------
-        self.final_layer = FinalLayer(H, config.patch_size, config.image_channels)
+        self.final_layer = FinalLayer(
+            H, config.patch_size, config.image_channels, use_adaln=use_adaln,
+        )
 
         self._init_weights()
 
     def _init_weights(self) -> None:
-        # Zero-init the last Linear of every adaLN_modulation so that blocks
-        # start as identity (shift=0, scale=0, gate=0) with zero conditioning.
-        # Also zero-init the output projection so early outputs start clean.
-        for block in self.blocks:
-            nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
-            nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
-        nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
-        nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
+        # AdaLN mode: zero-init every adaLN_modulation's last Linear so that
+        # blocks start as identity (shift=0, scale=0, gate=0) with zero c —
+        # the canonical DiT "AdaLN-Zero" warmstart.  Token mode has no such
+        # modulation; the blocks are plain pre-norm transformers from step 0.
+        if self.config.cond_mode == "adaln":
+            for block in self.blocks:
+                nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
+                nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
+            nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
+            nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
+        # Always zero-init the final output projection so early outputs start
+        # clean regardless of conditioning mode.
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
 
@@ -142,8 +195,9 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
             stroke_tokens: (B, num_stroke_tokens, hidden_size) — token sequence
                            from StrokeEmbedder; each token has dimension hidden_size.
             cond:          (B, cond_dim) or None — optional external conditioning
-                           signal (e.g. stroke program embedding); when None the
-                           adaLN conditioning vector is zero.
+                           signal (e.g. stroke program embedding).
+                           ``adaln`` mode: None falls back to a zero AdaLN vector.
+                           ``token`` mode: None inserts zero cond token(s).
         Returns:
             (B, image_channels, image_size, image_size)
         """
@@ -151,6 +205,7 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         cfg = self.config
         H = cfg.hidden_size
         dev = stroke_tokens.device
+        dtype = stroke_tokens.dtype
 
         if num_stroke_tokens != cfg.num_stroke_tokens:
             raise ValueError(
@@ -169,44 +224,90 @@ class DiTRenderer(StrokeRenderer[DiTRendererConfig]):
         img_type = torch.zeros(cfg.num_patches, dtype=torch.long, device=dev)
         img_tokens = img_tokens + self.token_type_embed(img_type)
 
-        # ---- Concatenate: stroke first, image after ----------------------
-        # Stroke: x[:, :num_stroke_tokens]   Image: x[:, num_stroke_tokens:]
-        x = torch.cat([stroke_tokens, img_tokens], dim=1)  # (B, T, H)
+        if cfg.cond_mode == "token":
+            # ---- Cond token(s): type 2, prepended to the sequence --------
+            k = cfg.num_cond_tokens
+            if self.cond_proj is not None and cond is not None:
+                cond_tokens = self.cond_proj(cond).view(B, k, H)
+            else:
+                cond_tokens = torch.zeros(B, k, H, device=dev, dtype=dtype)
+            cond_type = torch.full((k,), 2, dtype=torch.long, device=dev)
+            cond_tokens = cond_tokens + self.token_type_embed(cond_type)
 
-        # ---- adaLN conditioning vector -----------------------------------
-        if self.cond_proj is not None and cond is not None:
-            c = self.cond_proj(cond)                  # (B, H)
+            x = torch.cat([cond_tokens, stroke_tokens, img_tokens], dim=1)
+            prefix = k + num_stroke_tokens
+            for block in self.blocks:
+                x = block(x)
+            x = x[:, prefix:]                         # (B, num_patches, H)
+            x = self.final_layer(x)                   # (B, num_patches, p²·C)
         else:
-            c = torch.zeros(B, H, device=dev, dtype=stroke_tokens.dtype)
+            # ---- AdaLN conditioning vector --------------------------------
+            x = torch.cat([stroke_tokens, img_tokens], dim=1)
+            if self.cond_proj is not None and cond is not None:
+                c = self.cond_proj(cond)              # (B, H)
+            else:
+                c = torch.zeros(B, H, device=dev, dtype=dtype)
+            for block in self.blocks:
+                x = block(x, c)
+            x = x[:, num_stroke_tokens:]              # (B, num_patches, H)
+            x = self.final_layer(x, c)                # (B, num_patches, p²·C)
 
-        # ---- Transformer blocks -----------------------------------------
-        for block in self.blocks:
-            x = block(x, c)
-
-        # ---- Extract image tokens and decode ----------------------------
-        x = x[:, num_stroke_tokens:]              # (B, num_patches, H)
-        x = self.final_layer(x, c)                    # (B, num_patches, p²·C)
         return self._unpatchify(x)                    # (B, C, H, W)
 
     def _adapt_unconditioned_state_dict(
         self,
         state_dict: dict[str, torch.Tensor],
     ) -> dict[str, torch.Tensor]:
-        """Insert cond_proj weights so strict loading succeeds.
+        """Adapt a pretrained unconditioned DiT state dict for strict loading.
 
-        The pretrained unconditioned DiT has no cond_proj module.  The new
-        conditioned model adds cond_proj: Linear(cond_dim, hidden_size).
+        The pretrained checkpoint was saved from an unconditioned adaln-mode
+        model (no cond_proj).  Depending on the target ``cond_mode``, the new
+        model differs from the pretrained along different axes:
 
-        cond_proj keeps its Kaiming-uniform init rather than being zeroed.
-        Zeroing it alongside the zero-init adaLN_modulation weights creates a
-        gradient deadlock (d(loss)/d(cond_proj) = 0 always), permanently
-        preventing the conditioning pathway from activating.  AdaLN-Zero's
-        identity-at-init property is still satisfied since adaLN_modulation
-        output remains zero at init regardless of cond_proj.
+        * ``adaln`` mode: only ``cond_proj`` is new.  It's filled from fresh
+          Kaiming-uniform init rather than zeroed — zeroing alongside the
+          zero-init ``adaLN_modulation`` weights would create a gradient
+          deadlock (d(loss)/d(cond_proj) = 0 always), permanently preventing
+          the conditioning pathway from activating.  AdaLN-Zero's
+          identity-at-init property still holds because
+          ``adaLN_modulation`` output is zero at init regardless of cond_proj.
+
+        * ``token`` mode: the target has no ``adaLN_modulation`` modules
+          (those keys are dropped from the pretrained SD), but gains
+          elementwise-affine LayerNorm weights (``norm1/2``, ``norm_final``
+          in every block and the final layer) which are filled from fresh
+          init (weight=1, bias=0 by default).  ``token_type_embed`` grows
+          from 2→3 rows; the first two rows come from the pretrained, the
+          third (cond type) from fresh init.  There is no
+          identity-at-init guarantee in token mode — the blocks are
+          standard pre-norm transformers from step 0.
         """
         assert self.cond_proj is not None, "cond_proj must exist when cond_dim is set"
-        state_dict["cond_proj.weight"] = self.cond_proj.weight.data.clone()
-        state_dict["cond_proj.bias"] = self.cond_proj.bias.data.clone()
+        fresh = self.state_dict()
+
+        # Drop any pretrained keys that don't exist in the target model
+        # (e.g. ``*.adaLN_modulation.*`` when loading into token mode).
+        for k in list(state_dict.keys()):
+            if k not in fresh:
+                del state_dict[k]
+
+        # Merge token_type_embed across differing shapes: keep the first N
+        # pretrained rows (image, stroke) and fill any additional rows (cond)
+        # from fresh init.
+        key = "token_type_embed.weight"
+        if key in state_dict and state_dict[key].shape != fresh[key].shape:
+            merged = fresh[key].clone()
+            n_pretrained = state_dict[key].shape[0]
+            merged[:n_pretrained] = state_dict[key]
+            state_dict[key] = merged
+
+        # Fill any keys present in the target but missing from the pretrained
+        # SD (cond_proj, elementwise_affine norm params in token mode, etc.)
+        # from fresh initialisation.
+        for k, v in fresh.items():
+            if k not in state_dict:
+                state_dict[k] = v.clone()
+
         return state_dict
 
     def _unpatchify(self, x: torch.Tensor) -> torch.Tensor:
@@ -278,21 +379,35 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
 
 
 class DiTBlock(nn.Module):
-    """DiT block with adaLN-Zero conditioning.
+    """Transformer block with either AdaLN-Zero or plain pre-norm conditioning.
 
-    Takes a sequence of tokens x and a conditioning vector c.
-    When c is all-zeros and the adaLN linear is zero-initialized, the block
-    acts as an identity residual — making zero-conditioning equivalent to
-    no conditioning.
+    ``use_adaln=True``  — DiT-style AdaLN-Zero: LayerNorm has no affine, and a
+    conditioning vector c is projected to (shift, scale, gate) pairs that
+    modulate attention and MLP residuals.  With zero c and zero-init modulation
+    weights the block starts as an identity residual (stable warmstart).
+
+    ``use_adaln=False`` — Plain pre-norm transformer: LayerNorm has learned
+    affine, no ``adaLN_modulation``, no conditioning input.  Conditioning must
+    reach the block through the token sequence (see DiTRenderer's
+    ``cond_mode='token'`` pathway).  No identity-at-init property — the block
+    is a standard pre-norm layer from step 0.
     """
-    def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        use_adaln: bool = True,
+    ):
         super().__init__()
-        self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.use_adaln = use_adaln
+        # AdaLN provides the affine; plain pre-norm has its own.
+        self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=not use_adaln, eps=1e-6)
         # dropout here applies to attention weights
         self.attn = nn.MultiheadAttention(
             hidden_size, num_heads, dropout=dropout, batch_first=True
         )
-        self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=not use_adaln, eps=1e-6)
         mlp_hidden = int(hidden_size * _MLP_RATIO)
         self.mlp = nn.Sequential(
             nn.Linear(hidden_size, mlp_hidden),
@@ -302,51 +417,78 @@ class DiTBlock(nn.Module):
         )
         # Residual dropout applied after attention and MLP before the gated add
         self.drop = nn.Dropout(dropout)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(hidden_size, 6 * hidden_size, bias=True),
-        )
+        if use_adaln:
+            self.adaLN_modulation = nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(hidden_size, 6 * hidden_size, bias=True),
+            )
 
-    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, c: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Args:
             x: (B, T, hidden_size) — token sequence
-            c: (B, hidden_size)    — conditioning vector
+            c: (B, hidden_size)    — conditioning vector (required iff use_adaln)
         Returns:
             (B, T, hidden_size)
         """
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.adaLN_modulation(c).chunk(6, dim=1)
-        )
-        x_norm = modulate(self.norm1(x), shift_msa, scale_msa)
-        attn_out, _ = self.attn(x_norm, x_norm, x_norm)
-        x = x + gate_msa.unsqueeze(1) * self.drop(attn_out)
-        x = x + gate_mlp.unsqueeze(1) * self.drop(
-            self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
-        )
+        if self.use_adaln:
+            assert c is not None, "DiTBlock with use_adaln=True requires c."
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+                self.adaLN_modulation(c).chunk(6, dim=1)
+            )
+            x_norm = modulate(self.norm1(x), shift_msa, scale_msa)
+            attn_out, _ = self.attn(x_norm, x_norm, x_norm)
+            x = x + gate_msa.unsqueeze(1) * self.drop(attn_out)
+            x = x + gate_mlp.unsqueeze(1) * self.drop(
+                self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+            )
+        else:
+            x_norm = self.norm1(x)
+            attn_out, _ = self.attn(x_norm, x_norm, x_norm)
+            x = x + self.drop(attn_out)
+            x = x + self.drop(self.mlp(self.norm2(x)))
         return x
 
 
 class FinalLayer(nn.Module):
-    """adaLN-Zero final layer: normalise, modulate, then project each token to
-    patch_size² × out_channels values for unpatchifying."""
-    def __init__(self, hidden_size: int, patch_size: int, out_channels: int):
-        super().__init__()
-        self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(hidden_size, 2 * hidden_size, bias=True),
-        )
+    """Final projection head: normalise, optionally modulate, then project each
+    token to patch_size² × out_channels values for unpatchifying.
 
-    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    ``use_adaln`` mirrors ``DiTBlock.use_adaln``.
+    """
+    def __init__(
+        self,
+        hidden_size: int,
+        patch_size: int,
+        out_channels: int,
+        use_adaln: bool = True,
+    ):
+        super().__init__()
+        self.use_adaln = use_adaln
+        self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=not use_adaln, eps=1e-6)
+        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True)
+        if use_adaln:
+            self.adaLN_modulation = nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(hidden_size, 2 * hidden_size, bias=True),
+            )
+
+    def forward(
+        self, x: torch.Tensor, c: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Args:
             x: (B, T, hidden_size)
-            c: (B, hidden_size)
+            c: (B, hidden_size) — required iff use_adaln
         Returns:
             (B, T, patch_size² * out_channels)
         """
-        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
-        x = modulate(self.norm_final(x), shift, scale)
+        if self.use_adaln:
+            assert c is not None, "FinalLayer with use_adaln=True requires c."
+            shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
+            x = modulate(self.norm_final(x), shift, scale)
+        else:
+            x = self.norm_final(x)
         return self.linear(x)

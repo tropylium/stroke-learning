@@ -23,3 +23,5 @@ pos_embed_type: sincos
 
 # Dropout rate applied to attention weights and residual paths (0.0 = disabled).
 dropout: 0.1
+
+cond_mode: adaln
