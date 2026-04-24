@@ -372,8 +372,12 @@ def main(hydra_cfg: DictConfig) -> None:
     logger.info(f"Training for {cfg.training.epochs} epochs...")
     for epoch in range(cfg.training.epochs + 1):
 
-        # Evaluation at epoch 0 gives an untrained baseline
-        if epoch % cfg.wandb.test_interval == 0:
+        # Evaluation at epoch 0 gives an untrained baseline; the final
+        # epoch is always evaluated so we don't need a redundant
+        # post-loop eval pass (which also caused duplicate rank-figure
+        # images on wandb when ``epochs`` was a multiple of
+        # ``test_interval``).
+        if epoch % cfg.wandb.test_interval == 0 or epoch == cfg.training.epochs:
             test, test_items = _run_evaluate(run.test_loader, return_per_item=True)
             log_dict: dict = {f"test/{k}": v for k, v in test.items()}
 
@@ -413,9 +417,8 @@ def main(hydra_cfg: DictConfig) -> None:
                     )
                     log_dict["unseen/neg_sim_vs_train"] = neg_sim_vs_train
 
-            wandb.log(log_dict, step=epoch)
+                wandb.log(log_dict, step=epoch)
 
-            if accelerator.is_main_process:
                 _log_viz(train_eval_views, "train", epoch)
                 _log_rank_figure(run.test_loader.dataset, test_items, "test", epoch)
                 if unseen_eval_views is not None:
@@ -478,10 +481,11 @@ def main(hydra_cfg: DictConfig) -> None:
             lr_log = {"lr": cfg.training.lr_example_learner}
 
         if epoch % cfg.wandb.log_interval == 0:
-            wandb.log({
-                **{f"train/{k}": v for k, v in train.items()},
-                **lr_log,
-            }, step=epoch)
+            if accelerator.is_main_process:
+                wandb.log({
+                    **{f"train/{k}": v for k, v in train.items()},
+                    **lr_log,
+                }, step=epoch)
             logger.info(
                 f"Epoch {epoch}/{cfg.training.epochs} | "
                 f"train_loss={train['loss']:.6f} "
@@ -490,61 +494,17 @@ def main(hydra_cfg: DictConfig) -> None:
                 f"lr_el={lr_log.get('lr/example_learner', lr_log.get('lr')):.2e}"
             )
 
-    # Final evaluation and checkpoint
-    final, final_items = _run_evaluate(run.test_loader, return_per_item=True)
-    final_log: dict = {f"test/final_{k}": v for k, v in final.items()}
-
-    final_unseen = None
-    final_unseen_items: dict[str, torch.Tensor] = {}
-    if run.unseen_loader is not None:
-        final_unseen, final_unseen_items = _run_evaluate(
-            run.unseen_loader, return_per_item=True,
-        )
-        final_log.update({f"unseen/final_{k}": v for k, v in final_unseen.items()})
-        if accelerator.is_main_process:
-            final_train_views  = _sample_eval_views(run.dataset)
-            final_unseen_views = _sample_eval_views(run.unseen_dataset)
-            final_log["unseen/final_neg_sim_vs_train"] = cross_pool_neg_sim(
-                final_unseen_views, final_train_views,
-            )
-
-    if accelerator.is_main_process:
-        test_globals = _log_per_dataset(
-            run.test_loader.dataset, final_items, "test", cfg.training.epochs,
-        )
-        final_log.update({f"test/final_{k}": v for k, v in test_globals.items()})
-        _log_rank_figure(
-            run.test_loader.dataset, final_items, "test", cfg.training.epochs,
-        )
-        if run.unseen_loader is not None:
-            unseen_globals = _log_per_dataset(
-                run.unseen_loader.dataset, final_unseen_items,
-                "unseen", cfg.training.epochs,
-            )
-            final_log.update(
-                {f"unseen/final_{k}": v for k, v in unseen_globals.items()}
-            )
-            _log_rank_figure(
-                run.unseen_loader.dataset, final_unseen_items,
-                "unseen", cfg.training.epochs,
-            )
-
-    wandb.log(final_log, step=cfg.training.epochs)
-    if final_unseen is not None:
-        logger.info(f"Final unseen test loss: {final_unseen['loss']:.6f}")
-    logger.info(
-        f"Final test loss={final['loss']:.6f} "
-        f"(c={final['loss_contrastive']:.4f}, r={final['loss_recon']:.4f})"
-    )
-
-    # Checkpoint — filesystem write, main process only.
+    # Checkpoint — filesystem write, main process only.  Final-epoch
+    # evaluation and wandb logging already happened inside the loop
+    # above; ``test`` is the most recent eval scalar dict and is
+    # guaranteed to be set (epoch 0 always enters the eval branch).
     if accelerator.is_main_process:
         # Unwrap DDP/compile wrappers before saving.
         run.stroke_embedder = accelerator.unwrap_model(run.stroke_embedder, keep_torch_compile=False)
         run.image_embedder  = accelerator.unwrap_model(run.image_embedder,  keep_torch_compile=False)
         run.example_learner = accelerator.unwrap_model(run.example_learner, keep_torch_compile=False)
         run.renderer        = accelerator.unwrap_model(run.renderer,        keep_torch_compile=False)
-        run.save_checkpoint(epoch=cfg.training.epochs, test_loss=final["loss"])
+        run.save_checkpoint(epoch=cfg.training.epochs, test_loss=test["loss"])
         logger.info(
             f"Models saved to {run.run_dir}/final/"
             f"{{stroke_embedder,image_embedder,example_learner,stroke_renderer}}/"

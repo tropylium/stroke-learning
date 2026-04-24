@@ -198,35 +198,28 @@ def setup_models(
     logger: logging.Logger,
     device: torch.device,
 ) -> tuple[StrokeEmbedder, ImageEmbedder, ExampleLearner, StrokeRenderer]:
-    """Build all four models from config with randomly initialised weights.
+    """Set up all four models, loading from checkpoints or building from config.
 
-    Injected fields (not required in the user-facing config dicts):
-      stroke_embedder : num_stroke_params — from first stroke dataset's num_params
-      stroke_renderer : embedding_dim / image_size / image_channels /
-                        num_stroke_tokens / cond_dim — all derived below
+    Each module independently uses its ``<module>_checkpoint`` field when
+    set (``StrokeEmbedder.load`` / ``ImageEmbedder.load`` / ``ExampleLearner.load``
+    / ``StrokeRenderer.load``) and is validated against the global config;
+    otherwise it is built from scratch with dataset-derived fields injected
+    (``num_stroke_params``, latent ``image_size`` / ``image_channels``,
+    ``num_stroke_tokens``, ``cond_dim``).  ``stroke_renderer_checkpoint``
+    additionally accepts unconditioned (stroke_rendering_v2) checkpoints
+    via ``from_unconditioned`` weight surgery.
     """
     ref_ds = stroke_datasets[0]
-    num_stroke_params = ref_ds.num_params
-    latent_image_size = ref_ds.config.image_size // 8   # VAE latent spatial size
 
-    # ── Stroke embedder ──
-    stroke_emb = build_stroke_embedder(
-        {**cfg.stroke_embedder, "num_stroke_params": num_stroke_params}
-    ).to(device)
+    stroke_emb = _setup_stroke_embedder(cfg, ref_ds, device)
+    image_emb  = _setup_image_embedder(cfg, ref_ds, device)
+    learner    = _setup_example_learner(cfg, device)
+    renderer   = _setup_stroke_renderer(cfg, stroke_emb, learner, ref_ds, device)
 
-    # ── Image embedder (inject dataset-derived spatial dims last so they win
-    # over any placeholder values present in the sub-config) ──
-    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
-    image_emb = embedder_cls(embedder_config_cls(**{
-        **cfg.image_embedder,
-        "image_size":     latent_image_size,
-        "image_channels": LATENT_CHANNELS,
-    })).to(device)
-
-    # ── Dimension consistency check ──
+    # ── Cross-model dimension consistency check ──
     stroke_dim = stroke_emb.embedding_dim()
     image_dim  = image_emb.config.embedding_dim
-    hidden_dim = cfg.example_learner["hidden_size"]
+    hidden_dim = learner.config.hidden_size
     if not (stroke_dim == image_dim == hidden_dim):
         raise ValueError(
             f"Embedding dimension mismatch: "
@@ -242,21 +235,6 @@ def setup_models(
             f"for multi-token embedder '{type(stroke_emb).__name__}'."
         )
 
-    # ── Example learner ──
-    learner = build_example_learner(
-        {**cfg.example_learner, "num_examples": cfg.num_examples}
-    ).to(device)
-
-    # ── Stroke renderer (conditioned on example_learner's cond_dim) ──
-    renderer = build_stroke_renderer({
-        **cfg.stroke_renderer,
-        "embedding_dim":     stroke_emb.embedding_dim(),
-        "image_size":        latent_image_size,
-        "image_channels":    LATENT_CHANNELS,
-        "num_stroke_tokens": stroke_emb.num_tokens(),
-        "cond_dim":          cfg.embedding_dim,
-    }).to(device)
-
     def _p(m: torch.nn.Module) -> str:
         return f"{sum(p.numel() for p in m.parameters()):,}"
     logger.info(
@@ -266,6 +244,127 @@ def setup_models(
         f"Renderer ({type(renderer).__name__}): {_p(renderer)}"
     )
     return stroke_emb, image_emb, learner, renderer
+
+
+def _check(errors: list[str], condition: bool, msg: str) -> None:
+    if not condition:
+        errors.append(msg)
+
+
+def _setup_stroke_embedder(
+    cfg: ContrastiveConfig,
+    ref_ds: StrokeDataset,
+    device: torch.device,
+) -> StrokeEmbedder:
+    if cfg.stroke_embedder_checkpoint is not None:
+        embedder = StrokeEmbedder.load(
+            Path(cfg.stroke_embedder_checkpoint), device=device,
+        )
+        errors: list[str] = []
+        _check(errors, embedder.embedding_dim() == cfg.embedding_dim,
+               f"  embedding_dim={embedder.embedding_dim()} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, embedder.num_tokens() == cfg.max_num_params,
+               f"  num_tokens={embedder.num_tokens()} != cfg.max_num_params={cfg.max_num_params}")
+        if errors:
+            raise ValueError("stroke_embedder_checkpoint mismatch:\n" + "\n".join(errors))
+        return embedder
+    return build_stroke_embedder(
+        {**cfg.stroke_embedder, "num_stroke_params": ref_ds.num_params}
+    ).to(device)
+
+
+def _setup_image_embedder(
+    cfg: ContrastiveConfig,
+    ref_ds: StrokeDataset,
+    device: torch.device,
+) -> ImageEmbedder:
+    expected_size = ref_ds.config.image_size // 8
+    if cfg.image_embedder_checkpoint is not None:
+        embedder = ImageEmbedder.load(
+            Path(cfg.image_embedder_checkpoint), device=device,
+        )
+        errors: list[str] = []
+        _check(errors, embedder.config.embedding_dim == cfg.embedding_dim,
+               f"  embedding_dim={embedder.config.embedding_dim} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, embedder.config.image_size == expected_size,
+               f"  image_size={embedder.config.image_size} != dataset latent size={expected_size}")
+        _check(errors, embedder.config.image_channels == LATENT_CHANNELS,
+               f"  image_channels={embedder.config.image_channels} != LATENT_CHANNELS={LATENT_CHANNELS}")
+        if errors:
+            raise ValueError("image_embedder_checkpoint mismatch:\n" + "\n".join(errors))
+        return embedder
+    embedder_cls, embedder_config_cls = get_image_embedder_class(cfg.image_embedder["type"])
+    return embedder_cls(embedder_config_cls(**{
+        **cfg.image_embedder,
+        "image_size":     expected_size,
+        "image_channels": LATENT_CHANNELS,
+    })).to(device)
+
+
+def _setup_example_learner(
+    cfg: ContrastiveConfig,
+    device: torch.device,
+) -> ExampleLearner:
+    if cfg.example_learner_checkpoint is not None:
+        learner = ExampleLearner.load(
+            Path(cfg.example_learner_checkpoint), device=device,
+        )
+        errors: list[str] = []
+        _check(errors, learner.config.hidden_size == cfg.embedding_dim,
+               f"  hidden_size={learner.config.hidden_size} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, learner.config.cond_dim == cfg.embedding_dim,
+               f"  cond_dim={learner.config.cond_dim} != cfg.embedding_dim={cfg.embedding_dim}")
+        _check(errors, learner.config.num_examples == cfg.num_examples,
+               f"  num_examples={learner.config.num_examples} != cfg.num_examples={cfg.num_examples}")
+        if errors:
+            raise ValueError("example_learner_checkpoint mismatch:\n" + "\n".join(errors))
+        return learner
+    return build_example_learner(
+        {**cfg.example_learner, "num_examples": cfg.num_examples}
+    ).to(device)
+
+
+def _setup_stroke_renderer(
+    cfg: ContrastiveConfig,
+    stroke_emb: StrokeEmbedder,
+    learner: ExampleLearner,
+    ref_ds: StrokeDataset,
+    device: torch.device,
+) -> StrokeRenderer:
+    cond_dim = learner.config.cond_dim
+    expected_size = ref_ds.config.image_size // 8
+    if cfg.stroke_renderer_checkpoint is not None:
+        renderer = StrokeRenderer.load(
+            Path(cfg.stroke_renderer_checkpoint), device=device,
+        )
+        if renderer.config.cond_dim is None:
+            # Unconditioned checkpoint (stroke_rendering_v2): apply weight
+            # surgery to fold in a fresh conditioning path of the right dim.
+            renderer = type(renderer).from_unconditioned(
+                config=renderer.config,
+                cond_dim=cond_dim,
+                state_dict=renderer.state_dict(),
+            )
+        errors: list[str] = []
+        _check(errors, renderer.config.embedding_dim == stroke_emb.embedding_dim(),
+               f"  embedding_dim={renderer.config.embedding_dim} != stroke_embedder.embedding_dim()={stroke_emb.embedding_dim()}")
+        _check(errors, renderer.config.image_size == expected_size,
+               f"  image_size={renderer.config.image_size} != dataset latent size={expected_size}")
+        _check(errors, renderer.config.image_channels == LATENT_CHANNELS,
+               f"  image_channels={renderer.config.image_channels} != LATENT_CHANNELS={LATENT_CHANNELS}")
+        _check(errors, renderer.config.cond_dim == cond_dim,
+               f"  cond_dim={renderer.config.cond_dim} != example_learner.cond_dim={cond_dim}")
+        if errors:
+            raise ValueError("stroke_renderer_checkpoint mismatch:\n" + "\n".join(errors))
+        return renderer.to(device)
+    return build_stroke_renderer({
+        **cfg.stroke_renderer,
+        "embedding_dim":     stroke_emb.embedding_dim(),
+        "image_size":        expected_size,
+        "image_channels":    LATENT_CHANNELS,
+        "num_stroke_tokens": stroke_emb.num_tokens(),
+        "cond_dim":          cond_dim,
+    }).to(device)
 
 
 # ---------------------------------------------------------------------------
@@ -1335,21 +1434,16 @@ def reconstruction_grid_figure(
 # ---------------------------------------------------------------------------
 
 
-def _mean_median(x: torch.Tensor) -> dict[str, float]:
-    """Return mean/median for a 1-D tensor.
+def _median(x: torch.Tensor) -> float:
+    """Return median for a 1-D tensor.
 
-    Empty input yields NaNs — so downstream wandb tables don't silently
+    Empty input yields NaN — so downstream wandb tables don't silently
     drop rows for datasets that happened to receive zero items this epoch
     (e.g. a weight-zeroed entry in the ranged dataloader).
     """
     if x.numel() == 0:
-        nan = float("nan")
-        return {"mean": nan, "median": nan}
-    xf = x.float().cpu()
-    return {
-        "mean":   float(xf.mean().item()),
-        "median": float(xf.median().item()),
-    }
+        return float("nan")
+    return float(x.float().cpu().median().item())
 
 
 def per_dataset_recon_diagnostics(
@@ -1357,19 +1451,18 @@ def per_dataset_recon_diagnostics(
     per_item_recon: torch.Tensor,     # (N,)
     per_item_group_id: torch.Tensor,  # (N,) int
 ) -> tuple[dict[str, float], list[dict[str, Any]]]:
-    """Split per-item recon losses by entry_idx; compute mean + median.
+    """Split per-item recon losses by entry_idx; compute median.
 
     Returns:
-        global_metrics: dict with ``loss_recon_mean`` / ``loss_recon_median``.
-            Global ``loss_recon`` is already in ``evaluate()``'s scalar dict;
-            the median here is the additional distributional summary.
+        global_metrics: dict with ``loss_recon_median``.  Global
+            ``loss_recon`` (mean) is already in ``evaluate()``'s scalar
+            dict; the median here is the additional distributional
+            summary.
         rows: one dict per entry_idx with keys
-            ``dataset``, ``n_items``, ``loss_recon_{mean,median}``.
+            ``dataset``, ``n_items``, ``loss_recon_median``.
             Suitable for direct insertion into a ``wandb.Table``.
     """
-    global_metrics = {
-        f"loss_recon_{k}": v for k, v in _mean_median(per_item_recon).items()
-    }
+    global_metrics = {"loss_recon_median": _median(per_item_recon)}
 
     entry_idx = dataset.group_ids_to_entry_idx(per_item_group_id).cpu()
     recon_cpu = per_item_recon.detach().cpu()
@@ -1378,12 +1471,10 @@ def per_dataset_recon_diagnostics(
     for i, ds in enumerate(dataset.config.stroke_datasets):
         mask = entry_idx == i
         sub = recon_cpu[mask]
-        q = _mean_median(sub)
         rows.append({
             "dataset": ds.config.name,
             "n_items": int(sub.numel()),
-            "loss_recon_mean":   q["mean"],
-            "loss_recon_median": q["median"],
+            "loss_recon_median": _median(sub),
         })
     return global_metrics, rows
 

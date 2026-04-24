@@ -138,6 +138,19 @@ class ContrastiveConfig(BaseModel):
     example_learner: dict
     stroke_renderer: dict
 
+    # Optional pretrained checkpoints — one per module, each independent.
+    # When set, the corresponding model is loaded from that path (the dir
+    # saved by ``ContrastiveRun.save_checkpoint`` or compatible upstream
+    # task) and validated against the global config; otherwise the matching
+    # ``<module>`` dict above is used to build from scratch.
+    # ``stroke_renderer_checkpoint`` additionally accepts an unconditioned
+    # (stroke_rendering_v2) checkpoint — ``from_unconditioned`` weight
+    # surgery is applied automatically when ``cond_dim`` is absent.
+    stroke_embedder_checkpoint: str | None = None
+    image_embedder_checkpoint: str | None = None
+    example_learner_checkpoint: str | None = None
+    stroke_renderer_checkpoint: str | None = None
+
     training: ContrastiveTrainingConfig
     wandb: ContrastiveWandbConfig
 

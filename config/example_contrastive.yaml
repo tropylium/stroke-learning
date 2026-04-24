@@ -88,6 +88,21 @@ example_learner:
   num_layers: 4
   dropout: 0.1
 
+# ── Pretrained checkpoints (optional) ──────────────────────────────────────
+# Set any of these to a saved model directory (e.g.
+# ``runs/.../final/stroke_embedder``) to initialise that module from
+# pretrained weights instead of from scratch.  Each is independent; the
+# others will still be built from the config dicts above.  Loaded models
+# are validated against the global config (embedding_dim, max_num_params,
+# num_examples, latent image size) and will fail fast on a mismatch.
+# ``stroke_renderer_checkpoint`` additionally accepts an unconditioned
+# stroke_rendering_v2 checkpoint — from_unconditioned weight surgery is
+# applied automatically when cond_dim is absent.
+stroke_embedder_checkpoint: null
+image_embedder_checkpoint: null
+example_learner_checkpoint: null
+stroke_renderer_checkpoint: null
+
 training:
   epochs: 200
   batch_size: 64
@@ -127,10 +142,10 @@ training:
   train_size: 9000
   test_size: 1000
 
-  # First ``stroke_train_fraction`` of each stroke dataset is used for training;
-  # the rest is strictly reserved for test evaluation.  Split axis depends on
-  # ``num_variants``: K>1 splits variants, K=1 splits examples within the
-  # single variant.  See ``setup_datasets`` for the dispatch.
+  # Fraction of per-variant example slots reserved for training; the rest
+  # goes to the test split.  Both splits see every variant of every
+  # training stroke dataset — cross-variant generalisation is evaluated via
+  # the separate ``unseen_strokes`` loader instead.
   stroke_train_fraction: 0.9
 
   # Per-module learning rates.
