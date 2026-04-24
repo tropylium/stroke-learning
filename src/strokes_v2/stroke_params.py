@@ -1,5 +1,6 @@
 import math
 from abc import ABC, abstractmethod
+from typing import Callable
 
 import torch
 
@@ -122,6 +123,44 @@ class PositionGen(StrokeParameterGen):
         return Position(x=x, y=y)
 
 
+class CustomPositionGen(PositionGen):
+    """``PositionGen`` that delegates sampling to a caller-supplied fn.
+
+    ``fn`` is called with the active ``torch.Generator`` (possibly ``None``)
+    and must return a ``(x, y)`` pair of floats in canvas coordinates.
+    """
+
+    def __init__(self, fn: Callable[[torch.Generator | None], tuple[float, float]]):
+        self.fn = fn
+
+    def sample(self, rng: torch.Generator | None = None) -> Position:
+        x, y = self.fn(rng)
+        return Position(x=float(x), y=float(y))
+
+
+class PositionCentralBias(CustomPositionGen):
+    """Samples positions on ``[0, 1]^2`` biased toward the canvas center.
+
+    Each axis independently draws ``u ~ Uniform(-1, 1)`` and maps to
+    ``0.5 + 0.5 * sign(u) * |u|^(1 + bias)``.  ``bias=0`` recovers the
+    uniform distribution on ``[0, 1]^2``; larger values pull mass toward
+    ``(0.5, 0.5)`` (e.g. ``bias=1`` gives median axis-offset ``0.125``).
+    """
+
+    def __init__(self, bias: float):
+        if bias < 0:
+            raise ValueError(f"PositionCentralBias bias must be >= 0, got {bias}")
+        self.bias = bias
+        exponent = 1.0 + bias
+
+        def _sample(rng: torch.Generator | None) -> tuple[float, float]:
+            u = torch.rand(2, generator=rng) * 2.0 - 1.0
+            xy = 0.5 + 0.5 * torch.sign(u) * torch.abs(u).pow(exponent)
+            return xy[0].item(), xy[1].item()
+
+        super().__init__(_sample)
+
+
 # ---------------------------------------------------------------------------
 # Color
 # ---------------------------------------------------------------------------
@@ -227,6 +266,49 @@ class LengthGen(StrokeParameterGen):
         else:
             value = torch.rand(1, generator=rng).item()
         return Length(value=value)
+
+
+class CustomLengthGen(LengthGen):
+    """``LengthGen`` that delegates value sampling to a caller-supplied fn.
+
+    ``fn`` is called with the active ``torch.Generator`` (possibly ``None``)
+    and must return a single ``float``.  Use this when the built-in ``bias``
+    modes can't express the distribution you need (e.g. triangular,
+    truncated normal, mixture).
+    """
+
+    def __init__(self, fn: Callable[[torch.Generator | None], float]):
+        self.fn = fn
+
+    def sample(self, rng: torch.Generator | None = None) -> Length:
+        return Length(value=float(self.fn(rng)))
+
+
+class LengthTriangular(CustomLengthGen):
+    """Triangular distribution on ``[lo, hi]`` with peak at ``mode``.
+
+    Concentrates mass around ``mode`` and avoids the tails where very
+    small values collapse to sub-pixel blobs (trivially easy under MSE)
+    and very large ones are disproportionately penalised.
+    """
+
+    def __init__(self, lo: float, mode: float, hi: float):
+        if not lo < mode < hi:
+            raise ValueError(
+                f"LengthTriangular requires lo < mode < hi; "
+                f"got lo={lo}, mode={mode}, hi={hi}."
+            )
+        self.lo, self.mode, self.hi = lo, mode, hi
+        c = (mode - lo) / (hi - lo)
+        span = hi - lo
+
+        def _sample(rng: torch.Generator | None) -> float:
+            u = torch.rand(1, generator=rng).item()
+            if u < c:
+                return lo + ((u * c) ** 0.5) * span
+            return hi - (((1.0 - u) * (1.0 - c)) ** 0.5) * span
+
+        super().__init__(_sample)
 
 
 class Angle(StrokeParameter):

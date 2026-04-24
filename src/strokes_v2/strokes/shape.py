@@ -3,7 +3,15 @@ from typing import Literal
 import drawsvg
 from pydantic import BaseModel
 
-from ..stroke import Color, Length, LengthGen, Position, Stroke, register
+from ..stroke import (
+    Color,
+    Length,
+    LengthTriangular,
+    Position,
+    PositionCentralBias,
+    Stroke,
+    register,
+)
 
 
 @register("shape")
@@ -11,7 +19,11 @@ class Shape(Stroke):
     center: Position
     fill_color: Color
     diameter: Length
-    diameter_gen = LengthGen(bias="small")
+    # See MaterialIcon for rationale — same triangular diameter and central-
+    # biased center to keep shapes within the canvas and avoid loss-pathology
+    # extremes.
+    diameter_gen = LengthTriangular(lo=0.2, mode=0.3, hi=0.6)
+    center_gen = PositionCentralBias(bias=2.0)
 
     class Config(BaseModel):
         t: Literal["circle", "square", "diamond", "ring",

@@ -5,7 +5,15 @@ from pathlib import Path
 import drawsvg
 from pydantic import BaseModel, model_validator
 
-from ..stroke import Color, Length, LengthGen, Position, Stroke, register
+from ..stroke import (
+    Color,
+    Length,
+    LengthTriangular,
+    Position,
+    PositionCentralBias,
+    Stroke,
+    register,
+)
 
 # Resolved relative to CWD; same convention as create_stroke_dataset.py.
 MATERIAL_ICONS_DIR = Path("data/material_icons")
@@ -40,7 +48,11 @@ class MaterialIcon(Stroke):
     center: Position
     fill_color: Color
     diameter: Length
-    diameter_gen = LengthGen(bias="small")
+    # Triangular diameter (bulk in (0.2, 0.5), skewed small) and central-
+    # biased center keep the icon well inside the canvas and away from the
+    # trivially-easy very-small / off-canvas regimes.
+    diameter_gen = LengthTriangular(lo=0.2, mode=0.3, hi=0.6)
+    center_gen = PositionCentralBias(bias=2.0)
 
     class Config(BaseModel):
         name: str  # e.g. "favorite", "star", "escalator_warning"
