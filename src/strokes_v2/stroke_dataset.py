@@ -42,25 +42,70 @@ class StrokeDatasetConfig(BaseModel):
     (``E`` is a multiple of ``shard_size``), so no shard mixes the tail of
     one variant with the head of the next.
 
+    Two variant modes are supported:
+
+    * **Pipeline mode** (``stroke_names=None``): ``name`` is parsed as a
+      pipeline spec (``"circle+fixed(radius)"``), variants are drawn from
+      sampling the fixed(...) stage.  Every variant uses the same stroke
+      class.
+    * **Config-variant mode** (``stroke_names`` is a list): ``name`` is a
+      plain display label, and each entry of ``stroke_names`` is its own
+      pipeline spec that becomes one variant.  Used e.g. to pack many
+      material-icon strokes (``"material_icon name=favorite"``, ...) into
+      a single dataset.  All entries must share the same parameter schema
+      and must uniformly include or omit a ``fixed(...)`` stage.  Entries
+      with a fixed stage combine config variation with per-variant sampled
+      fixed params (e.g. ``"material_icon name=favorite+fixed(diameter)"``).
+
     Save directory is passed separately to ``generate_and_save`` / ``load_from_dir``
     so the same config can be used to write to different locations.
     """
 
     name: str
-    length: int
+    length: int | None = None
     min_examples_per_variant: int
+    stroke_names: list[str] | None = None
     seed: int = 42
     image_size: int = 256
     shard_size: int = 2000
 
     @model_validator(mode="after")
     def _check_constraints(self) -> "StrokeDatasetConfig":
-        if not self.pipeline.implies_single_variant:
-            if self.length % self.min_examples_per_variant != 0:
+        if self.stroke_names is not None:
+            if len(self.stroke_names) == 0:
+                raise ValueError("stroke_names must be non-empty.")
+            derived = len(self.stroke_names) * self.min_examples_per_variant
+            if self.length is None:
+                object.__setattr__(self, "length", derived)
+            elif self.length != derived:
                 raise ValueError(
-                    f"length ({self.length}) must be divisible by "
-                    f"min_examples_per_variant ({self.min_examples_per_variant})."
+                    f"length ({self.length}) must equal "
+                    f"len(stroke_names) * min_examples_per_variant ({derived})."
                 )
+            # Enforce uniform "has fixed stage" across entries so the params
+            # tensor has a consistent (1+A) axis.  Mixing entries with and
+            # without a fixed stage would require a per-variant A, which the
+            # storage layout can't express.
+            has_fixed = [
+                PipelineSpec.parse(s).fixed_stage is not None
+                for s in self.stroke_names
+            ]
+            if len(set(has_fixed)) > 1:
+                raise ValueError(
+                    "config-variant entries must uniformly include or omit "
+                    "a fixed(...) stage; got a mix."
+                )
+        else:
+            if self.length is None:
+                raise ValueError(
+                    "length is required unless stroke_names is provided."
+                )
+            if not self.pipeline.implies_single_variant:
+                if self.length % self.min_examples_per_variant != 0:
+                    raise ValueError(
+                        f"length ({self.length}) must be divisible by "
+                        f"min_examples_per_variant ({self.min_examples_per_variant})."
+                    )
         if self.length % self.shard_size != 0:
             raise ValueError(
                 f"length ({self.length}) must be divisible by "
@@ -85,14 +130,22 @@ class StrokeDatasetConfig(BaseModel):
         return self
 
     @property
+    def is_config_variant(self) -> bool:
+        return self.stroke_names is not None
+
+    @property
     def examples_per_variant(self) -> int:
         """Pool size per variant. Equals length for single-variant pipelines."""
+        if self.is_config_variant:
+            return self.min_examples_per_variant
         if self.pipeline.implies_single_variant:
             return self.length
         return self.min_examples_per_variant
 
     @property
     def num_variants(self) -> int:
+        if self.is_config_variant:
+            return len(self.stroke_names)
         return self.length // self.examples_per_variant
 
     @property
@@ -101,14 +154,37 @@ class StrokeDatasetConfig(BaseModel):
 
     @property
     def pipeline(self) -> PipelineSpec:
+        """Pipeline spec parsed from ``name``. Only valid outside config-variant mode."""
+        if self.is_config_variant:
+            raise ValueError(
+                "pipeline is not defined in config-variant mode; "
+                "use pipeline_for_variant(v) instead."
+            )
         return PipelineSpec.parse(self.name)
+
+    def pipeline_for_variant(self, v: int) -> PipelineSpec:
+        """Pipeline spec for variant ``v``.
+
+        Identical across variants outside config-variant mode.
+        """
+        if self.is_config_variant:
+            return PipelineSpec.parse(self.stroke_names[v])
+        return self.pipeline
 
     @property
     def stroke_cls(self) -> type[Stroke]:
+        """Stroke class. Only valid outside config-variant mode."""
         return get_stroke_class(self.pipeline.stroke_name)
+
+    def stroke_cls_for_variant(self, v: int) -> type[Stroke]:
+        return get_stroke_class(self.pipeline_for_variant(v).stroke_name)
 
     @property
     def num_augments(self) -> int:
+        if self.is_config_variant:
+            # Uniform across entries (enforced by validator), so entry 0
+            # speaks for all.
+            return 1 if self.pipeline_for_variant(0).fixed_stage is not None else 0
         return 1 if self.pipeline.fixed_stage is not None else 0
 
     def shard_dir(self, shard_idx: int, save_dir: Path) -> Path:
@@ -197,10 +273,27 @@ class StrokeDataset(Dataset):
             save_dir.mkdir(parents=True, exist_ok=True)
             config.save(save_dir / cls.CONFIG_FILE)
 
-        stroke_cls = config.stroke_cls
-        pipeline = config.pipeline
-        fixed_stage = pipeline.fixed_stage
-        num_params = len(stroke_cls._field_annotations)
+        # Resolve param schema.  In config-variant mode we require every
+        # variant's stroke class to share the same field layout so the
+        # params tensor has a single well-defined (P, 4) slot layout.  In
+        # pipeline mode this is trivially true (one stroke class).
+        if config.is_config_variant:
+            ref_cls = config.stroke_cls_for_variant(0)
+            ref_fields = tuple(ref_cls._field_annotations.keys())
+            for v in range(config.num_variants):
+                fields_v = tuple(
+                    config.stroke_cls_for_variant(v)._field_annotations.keys()
+                )
+                if fields_v != ref_fields:
+                    raise ValueError(
+                        f"config-variant entries must share the same param "
+                        f"schema; variant 0 ({config.stroke_names[0]!r}) has "
+                        f"{ref_fields}, variant {v} "
+                        f"({config.stroke_names[v]!r}) has {fields_v}."
+                    )
+            num_params = len(ref_fields)
+        else:
+            num_params = len(config.stroke_cls._field_annotations)
         A = config.num_augments
         E = config.examples_per_variant
         S = config.shard_size
@@ -243,20 +336,29 @@ class StrokeDataset(Dataset):
         # S>=E each shard has one line per whole variant it contains.
         shard_labels: dict[int, list[str]] = {i: [] for i in indices}
 
+        if config.is_config_variant:
+            source_desc = f"{config.num_variants} config-variant entry/entries"
+        else:
+            source_desc = f"'{config.pipeline.stroke_name}' ({config.num_variants} variant(s))"
         logger.info(
-            f"Generating {len(needed_variants)} variant(s) of "
-            f"'{pipeline.stroke_name}' ({E} examples each) into "
+            f"Generating {len(needed_variants)} variant(s) from "
+            f"{source_desc} ({E} examples each) into "
             f"{len(indices)} shard(s) (shard_size={S})..."
         )
 
         for v in tqdm(sorted(needed_variants), desc="Variants", unit="var", leave=False):
             variant_rng = torch.Generator(device="cpu").manual_seed(config.seed + v)
-            if fixed_stage is not None:
-                variant_state = sample_variant_state(stroke_cls, fixed_stage, variant_rng)
+            pipeline_v = config.pipeline_for_variant(v)
+            stroke_cls = get_stroke_class(pipeline_v.stroke_name)
+            if pipeline_v.fixed_stage is not None:
+                variant_state = sample_variant_state(
+                    stroke_cls, pipeline_v.fixed_stage, variant_rng,
+                )
             else:
                 variant_state = VariantState(fixed_slots={})
-
-            variant_label = variant_state.format_label(pipeline.stroke_name, stroke_cls)
+            variant_label = variant_state.format_label(
+                pipeline_v.stroke_name, stroke_cls,
+            )
 
             strokes = stroke_cls.generate(E, variant_rng)
             orig_params, model_params, images_np = _process_variant(

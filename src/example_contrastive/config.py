@@ -61,10 +61,10 @@ class ContrastiveTrainingConfig(BaseModel):
 
     profile: bool = False
 
-    # Fraction of each dataset reserved for training.  Axis depends on the
-    # underlying stroke dataset: K>1 splits on the variant axis, K=1 splits
-    # on the example axis within the single variant.  See
-    # ``setup_datasets`` for the full dispatch.
+    # Fraction of per-variant example slots reserved for training; the
+    # remainder goes to the test split.  Both splits see all variants of
+    # every training stroke dataset — cross-variant generalisation is
+    # measured via the separate ``unseen_strokes`` loader instead.
     stroke_train_fraction: float = 0.9
 
     lr_stroke_embedder: float = 1e-4

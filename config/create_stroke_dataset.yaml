@@ -19,12 +19,22 @@ save_dir: null
 # Total number of examples to generate.
 # For infinite-variant pipelines, must be divisible by min_examples_per_variant.
 # num_variants is derived as length // examples_per_variant.
+# In config-variant mode (stroke_names set), auto-derived from
+# len(stroke_names) * min_examples_per_variant if left null.
 length: 40000
 
 # Minimum pool size per variant.
 # For single-variant pipelines this is ignored; examples_per_variant = length.
 # For infinite-variant pipelines, examples_per_variant = min_examples_per_variant.
 min_examples_per_variant: 20
+
+# Config-variant mode: list of stroke specs, one variant per entry.  Overrides
+# the pipeline semantics of `name` (which becomes just a display/path label).
+# All entries must share the same param schema (i.e. stroke class) and must
+# not include a fixed(...) stage.  Use stroke_names_file to load from a text
+# file (one spec per line) — convenient for thousands of entries.
+stroke_names: null
+stroke_names_file: null
 
 # Random seed for reproducibility
 seed: 42

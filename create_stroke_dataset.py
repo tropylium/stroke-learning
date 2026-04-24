@@ -20,10 +20,30 @@ def main(cfg: DictConfig) -> None:
     else:
         save_dir = Path(cfg.save_dir)
 
+    # Resolve stroke_names, optionally loading from a text file (one spec per
+    # line). Supports generating a single dataset that aggregates many
+    # distinct stroke specs as "config variants" — cheaper than spinning up
+    # a separate VAE-loading run per spec.
+    stroke_names = cfg.get("stroke_names")
+    if stroke_names is not None:
+        stroke_names = list(stroke_names)
+    stroke_names_file = cfg.get("stroke_names_file")
+    if stroke_names_file:
+        if stroke_names:
+            raise ValueError(
+                "Set either stroke_names or stroke_names_file, not both."
+            )
+        stroke_names = [
+            line.strip()
+            for line in Path(stroke_names_file).read_text().splitlines()
+            if line.strip()
+        ]
+
     config = StrokeDatasetConfig(
         name=cfg.name,
         length=cfg.length,
         min_examples_per_variant=cfg.min_examples_per_variant,
+        stroke_names=stroke_names,
         seed=cfg.seed,
         image_size=cfg.image_size,
         shard_size=cfg.shard_size,

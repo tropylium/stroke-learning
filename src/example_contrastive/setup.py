@@ -32,21 +32,16 @@ LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 # ---------------------------------------------------------------------------
 
 def _split_range(ds: StrokeDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Train/test range for one stroke dataset.
+    """Train/test range over the example axis for one stroke dataset.
 
-    Axis depends on ``num_variants``: K>1 splits on the variant axis, K==1
-    splits on the example axis within the single variant.  See the
-    ``ContrastiveDataset`` module docstring for the corresponding sampling
-    semantics.
+    Both splits see every variant of the dataset; they differ only in which
+    example indices within each variant are in-scope.  Train-vs-unseen
+    separation is the job of a separate ``unseen_strokes`` loader — this
+    helper only partitions the training-stroke pool.
     """
-    K = ds.config.num_variants
-    if K > 1:
-        n_train = max(1, int(K * frac))
-        n_train = min(n_train, K - 1)  # keep >=1 in the test split
-        return (0, n_train), (n_train, K)
     E = ds.config.examples_per_variant
     n_train = max(1, int(E * frac))
-    n_train = min(n_train, E - 1)
+    n_train = min(n_train, E - 1)  # keep >=1 example for the test split
     return (0, n_train), (n_train, E)
 
 
@@ -81,13 +76,11 @@ def setup_datasets(
         tr, te = _split_range(ds, frac)
         train_ranges.append(tr)
         test_ranges.append(te)
-        K = ds.config.num_variants
-        axis = "variants" if K > 1 else "examples"
         logger.info(
             f"  stroke_datasets[{i}] ({ds.config.name}): "
-            f"K={K}, E={ds.config.examples_per_variant} | "
-            f"{tr[1] - tr[0]} train / {te[1] - te[0]} test ({axis}-axis split, "
-            f"fraction={frac})"
+            f"K={ds.config.num_variants}, E={ds.config.examples_per_variant} | "
+            f"{tr[1] - tr[0]} train / {te[1] - te[0]} test examples per variant "
+            f"(fraction={frac})"
         )
 
     weights = cfg.stroke_weights if cfg.stroke_weights else None

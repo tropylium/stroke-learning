@@ -8,12 +8,12 @@ Each data point is two independent *views* of the same *variant*:
 The contrastive group id uniquely identifies a (dataset, variant) pair so that
 NT-Xent / SupCon treats same-variant items as positives.
 
-Range semantics (``stroke_ranges``) depend on the underlying dataset:
-  - ``num_variants > 1``: range restricts which variant indices can be drawn;
-    all ``examples_per_variant`` within a drawn variant remain in-pool.
-  - ``num_variants == 1``: range restricts which example indices within the
-    single variant can be drawn.  Needed because 1-variant pipelines (e.g. a
-    plain stroke with no ``fixed(...)`` stage) have no variant axis to split.
+Range semantics (``stroke_ranges``) always restrict the example axis within
+each variant: every dataset entry contributes all ``num_variants`` variants,
+and for each variant only examples whose index lies in ``[start, end)`` are
+in-pool.  Train and test partitions therefore share every variant but draw
+from disjoint example slices; cross-variant generalisation is evaluated via
+a separate ``unseen_strokes`` loader (``setup_unseen_loader``).
 """
 
 import logging
@@ -80,11 +80,6 @@ class ContrastiveDatasetConfig(BaseModel):
         return self
 
 
-def _entry_is_variant_axis(ds: StrokeDataset) -> bool:
-    """True iff dataset ``ds`` uses variant-axis splitting (K > 1)."""
-    return ds.config.num_variants > 1
-
-
 class ContrastiveDataset(Dataset):
     """Contrastive pre-training dataset backed by VAE latents.
 
@@ -130,11 +125,11 @@ class ContrastiveDataset(Dataset):
                 )
             pool = self._entry_pool_size(i)
             if pool < needed:
-                axis = "variants" if _entry_is_variant_axis(ds) else "examples"
                 raise ValueError(
-                    f"stroke_datasets[{i}] ({_ds_name(ds)}) has in-scope pool size "
-                    f"{pool} ({axis}-axis) which is less than 2 * num_examples = {needed}. "
-                    f"Reduce num_examples or grow the dataset / range."
+                    f"stroke_datasets[{i}] ({_ds_name(ds)}) has in-scope "
+                    f"per-variant example pool size {pool}, less than "
+                    f"2 * num_examples = {needed}.  Reduce num_examples or "
+                    f"grow the dataset / range."
                 )
 
         # Global contrastive-group id offsets.  Each (dataset, variant) gets
@@ -231,18 +226,15 @@ class ContrastiveDataset(Dataset):
         return self.config.stroke_datasets[entry_idx].variant_label(variant_idx)
 
     def _entry_pool_size(self, entry_idx: int) -> int:
-        """In-scope pool size for the sanity check on entry ``entry_idx``.
+        """In-scope example count per variant for entry ``entry_idx``.
 
-        For K>1 this is "#variants in range" (each variant then yields E
-        examples, of which 2*num_examples are drawn).  For K==1 this is
-        "#examples in range" within the single variant.
+        Every sampled variant yields this many examples to draw from; we
+        require at least ``2 * num_examples`` of them so view A and view B
+        never overlap.
         """
         ds = self.config.stroke_datasets[entry_idx]
-        K = ds.config.num_variants
         E = ds.config.examples_per_variant
         rng = self.config.stroke_ranges
-        if K > 1:
-            return E  # every sampled variant has the full E examples available
         if rng is not None:
             return rng[entry_idx][1] - rng[entry_idx][0]
         return E
@@ -282,36 +274,26 @@ class ContrastiveDataset(Dataset):
         rng: torch.Generator,
         n_draw: int,
     ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
-        """Pick a variant from entry ``entry_idx`` and a permutation of its pool.
+        """Pick a variant uniformly from entry ``entry_idx`` and draw
+        ``n_draw`` example indices from that variant's in-scope example
+        range.  ``stroke_ranges[entry_idx]`` restricts the example axis
+        (see module docstring); all variants are always in scope.
 
         Returns ``(pool_params, pool_latents, variant_idx, perm)`` where
-        ``perm`` is a ``(n_draw,)`` index tensor into the variant's example
-        pool.  Handles the K>1 (variant-axis range) and K==1 (example-axis
-        range) cases uniformly.
+        ``perm`` indexes into the full example pool of the chosen variant.
         """
         ds = self.config.stroke_datasets[entry_idx]
         K = ds.config.num_variants
+        E = ds.config.examples_per_variant
         rng_cfg = self.config.stroke_ranges
 
-        if K > 1:
-            if rng_cfg is not None:
-                start, end = rng_cfg[entry_idx]
-            else:
-                start, end = 0, K
-            variant_idx = int(
-                torch.randint(start, end, (1,), generator=rng).item()
-            )
-            pool_params, pool_latents = ds[variant_idx]   # (E, P, 4), (E, C, H, W)
-            perm = torch.randperm(pool_params.shape[0], generator=rng)[:n_draw]
+        variant_idx = int(torch.randint(0, K, (1,), generator=rng).item())
+        pool_params, pool_latents = ds[variant_idx]   # (E, P, 4), (E, C, H, W)
+        if rng_cfg is not None:
+            start, end = rng_cfg[entry_idx]
         else:
-            variant_idx = 0
-            pool_params, pool_latents = ds[0]
-            E = pool_params.shape[0]
-            if rng_cfg is not None:
-                start, end = rng_cfg[entry_idx]
-            else:
-                start, end = 0, E
-            perm = torch.randperm(end - start, generator=rng)[:n_draw] + start
+            start, end = 0, E
+        perm = torch.randperm(end - start, generator=rng)[:n_draw] + start
 
         return pool_params, pool_latents, variant_idx, perm
 
