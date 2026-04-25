@@ -61,6 +61,10 @@ class ContrastiveTrainingConfig(BaseModel):
 
     profile: bool = False
 
+    # Save a checkpoint every this many epochs (in addition to the final).
+    # If epochs < checkpoint_interval, only the final checkpoint is saved.
+    checkpoint_interval: int = 500
+
     # Fraction of per-variant example slots reserved for training; the
     # remainder goes to the test split.  Both splits see all variants of
     # every training stroke dataset — cross-variant generalisation is

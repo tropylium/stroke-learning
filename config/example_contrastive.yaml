@@ -154,6 +154,8 @@ training:
   lr_example_learner: 1.0e-3
   lr_renderer:        1.0e-3
 
+  checkpoint_interval: 500
+
 wandb:
   disabled: false
   project: "stroke-learning|example-contrastive"

@@ -225,26 +225,24 @@ def main(hydra_cfg: DictConfig) -> None:
 
     # Per-dataset recon tables — one row per dataset per eval, logged fresh
     # each step.  Weave concats across history via
-    # ``runs.history.concat.table("<tag>/per_dataset").rows``.
     def _log_per_dataset(
         dataset: ContrastiveDataset,
         per_item: dict[str, torch.Tensor],
         tag: str,  # "test" or "unseen"
         step: int,
     ) -> dict[str, float]:
-        """Log per-dataset recon rows for this eval; return distributional globals."""
+        """Log per-dataset recon scalars for this eval; return distributional globals."""
         global_metrics, rows = per_dataset_recon_diagnostics(
             dataset,
             per_item["per_item_recon"],
             per_item["per_item_group_id"],
         )
-        cols = ["epoch"] + list(rows[0].keys()) if rows else ["epoch"]
-        data = [[step] + list(r.values()) for r in rows]
-        # wandb.Table + wandb.log are no-ops under wandb.disabled mode.
-        wandb.log(
-            {f"{tag}/per_dataset": wandb.Table(columns=cols, data=data)},
-            step=step,
-        )
+        section = "datasets-unseen" if tag == "unseen" else "datasets"
+        scalars = {
+            f"{section}/{r['dataset']}/recon_median": r["loss_recon_median"]
+            for r in rows
+        }
+        wandb.log(scalars, step=step)
         return global_metrics
 
     def _log_rank_figure(
@@ -442,6 +440,21 @@ def main(hydra_cfg: DictConfig) -> None:
                 f"pos/neg={test['pos_sim']:.3f}/{test['neg_sim']:.3f}"
                 f"{unseen_suffix}"
             )
+
+        if (
+            accelerator.is_main_process
+            and epoch > 0
+            and epoch < cfg.training.epochs
+            and epoch % cfg.training.checkpoint_interval == 0
+        ):
+            _orig = (run.stroke_embedder, run.image_embedder, run.example_learner, run.renderer)
+            run.stroke_embedder = accelerator.unwrap_model(run.stroke_embedder, keep_torch_compile=False)
+            run.image_embedder  = accelerator.unwrap_model(run.image_embedder,  keep_torch_compile=False)
+            run.example_learner = accelerator.unwrap_model(run.example_learner, keep_torch_compile=False)
+            run.renderer        = accelerator.unwrap_model(run.renderer,        keep_torch_compile=False)
+            run.save_checkpoint(epoch=epoch, test_loss=test["loss"], name=f"epoch_{epoch:05d}")
+            run.stroke_embedder, run.image_embedder, run.example_learner, run.renderer = _orig
+            logger.info(f"Checkpoint saved: {run.run_dir}/epoch_{epoch:05d}/")
 
         if epoch >= cfg.training.epochs:
             break
