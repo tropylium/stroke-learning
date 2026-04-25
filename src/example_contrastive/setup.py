@@ -1493,45 +1493,86 @@ def reconstruction_grid_by_rank_figure(
     random_seed: int = 0,
     title: str = "Reconstruction by rank",
 ) -> Figure:
-    """Best / random / worst reconstruction grid, selected by per-item loss.
+    """Best / random / worst reconstruction grid, per stroke dataset.
 
     ``per_item`` is the dict returned by ``evaluate(..., return_per_item=True)``
     (optionally after an ``accelerator.gather`` across ranks): keys
     ``per_item_recon``, ``per_item_group_id``, ``va_latents``, ``va_params``,
     ``vb_latents``, ``vb_params``.
 
-    Produces a ``(3*2) × k_per_rank`` grid:
-        rows 0/1: best  — GT / recon (lowest per-anchor recon loss)
-        rows 2/3: random — GT / recon (re-sampled via ``random_seed``)
-        rows 4/5: worst — GT / recon (highest per-anchor recon loss)
+    Let V = ``k_per_rank``, N = number of stroke datasets in ``dataset``.
+    Produces a ``(2 + V) × (2 * N)`` grid:
+        columns 2e / 2e+1 : GT / recon for dataset e
+        row 0             : best  (lowest per-anchor recon loss in each dataset)
+        rows 1 … V        : V random samples (re-seeded per epoch via random_seed)
+        row V+1           : worst (highest per-anchor recon loss in each dataset)
     """
     for m in [stroke_embedder, image_embedder, example_learner, renderer]:
         m.eval()
 
     losses_cpu = per_item["per_item_recon"].detach().cpu()
     groups_cpu = per_item["per_item_group_id"].detach().cpu()
-    N = losses_cpu.numel()
-    if N == 0:
+    n_items = losses_cpu.numel()
+
+    if n_items == 0:
         fig = Figure(figsize=(4, 2))
         FigureCanvasAgg(fig)
         ax = fig.add_subplot(1, 1, 1)
         ax.text(0.5, 0.5, "(no eval items)", ha="center", va="center")
         ax.set_axis_off()
         return fig
-    k = max(1, min(k_per_rank, N))
 
-    order = torch.argsort(losses_cpu)
-    best_idx  = order[:k]
-    worst_idx = order[-k:].flip(0)  # worst-first
-    rand_gen = torch.Generator().manual_seed(random_seed)
-    rand_idx = torch.randperm(N, generator=rand_gen)[:k]
+    N_ds = len(dataset.config.stroke_datasets)
+    V = k_per_rank  # number of random rows
 
-    sections: list[tuple[str, torch.Tensor]] = [
-        ("best",   best_idx),
-        ("random", rand_idx),
-        ("worst",  worst_idx),
-    ]
-    all_idx = torch.cat([idx for _, idx in sections], dim=0)
+    # Map every eval item to its stroke-dataset entry index.
+    entry_idx_per_item = dataset.group_ids_to_entry_idx(groups_cpu)  # (n_items,)
+
+    # Per-dataset: select indices of best, V random, and worst items.
+    # Each list element is either a global item index (int) or None (no data).
+    ds_best:  list[int | None] = []
+    ds_rands: list[list[int | None]] = []
+    ds_worst: list[int | None] = []
+
+    for e in range(N_ds):
+        bucket = (entry_idx_per_item == e).nonzero(as_tuple=False).squeeze(-1)
+        if bucket.numel() == 0:
+            ds_best.append(None)
+            ds_rands.append([None] * V)
+            ds_worst.append(None)
+            continue
+
+        b_losses = losses_cpu[bucket]
+        order = torch.argsort(b_losses)
+        ds_best.append(int(bucket[order[0]].item()))
+        ds_worst.append(int(bucket[order[-1]].item()))
+
+        # Random sample from the bucket (may repeat best/worst for tiny buckets).
+        gen = torch.Generator().manual_seed(random_seed + e)
+        n_bucket = bucket.numel()
+        perm = torch.randperm(n_bucket, generator=gen)
+        rands: list[int | None] = [
+            int(bucket[perm[j]].item()) if j < n_bucket else None
+            for j in range(V)
+        ]
+        ds_rands.append(rands)
+
+    # Collect all non-None indices; deduplicate while preserving order so a
+    # dataset with 1 item (best == worst) only renders once.
+    render_order: list[int] = []
+    seen: dict[int, int] = {}  # global_idx -> position in render_order
+    for gi_lists in (
+        [b for b in ds_best if b is not None],
+        [r for rands in ds_rands for r in rands if r is not None],
+        [w for w in ds_worst if w is not None],
+    ):
+        for gi in gi_lists:
+            if gi not in seen:
+                seen[gi] = len(render_order)
+                render_order.append(gi)
+
+    all_idx = torch.tensor(render_order, dtype=torch.long)
+    M = len(all_idx)
 
     va_latents = per_item["va_latents"][all_idx].to(device)  # (M, E, C, H, W)
     va_params  = per_item["va_params"][all_idx].to(device)
@@ -1539,48 +1580,86 @@ def reconstruction_grid_by_rank_figure(
     vb_params  = per_item["vb_params"][all_idx].to(device)
 
     z_a = _embed_view(stroke_embedder, image_embedder, example_learner,
-                      va_latents, va_params)              # (M, D)
+                      va_latents, va_params)                   # (M, D)
     pred_b, gt_b = _reconstruct_cross_view(
         stroke_embedder, renderer, z_a, vb_params, vb_latents,
     )  # (M*E, C, H, W)
 
-    M, E = vb_latents.shape[:2]
+    E = vb_latents.shape[1]
     pred_be = pred_b.view(M, E, *pred_b.shape[1:])
     gt_be   = gt_b.view(M, E, *gt_b.shape[1:])
 
-    # Show the first of E targets per item — per-anchor loss is already
-    # averaged over E, so single-view plotting preserves the ordering.
+    # Show the first of E targets per item.
     gt_rgb   = vae_decode(vae, gt_be[:, 0]).detach().cpu().clamp(0, 1)
     pred_rgb = vae_decode(vae, pred_be[:, 0]).detach().cpu().clamp(0, 1)
     gt_np    = gt_rgb.permute(0, 2, 3, 1).numpy()
     pred_np  = pred_rgb.permute(0, 2, 3, 1).numpy()
 
-    fig = Figure(figsize=(max(4, k * 1.8), 1.8 * 2 * len(sections) + 0.4))
-    FigureCanvasAgg(fig)
-    axes = fig.subplots(2 * len(sections), k, squeeze=False)
+    # --- Build figure: (2+V) rows × (2*N_ds) columns ---
+    n_rows = 2 + V
+    n_cols = 2 * N_ds
+    row_labels = ["best"] + [f"rand {j + 1}" for j in range(V)] + ["worst"]
 
-    cursor = 0
-    for s, (label, idx_t) in enumerate(sections):
-        row_gt, row_pred = 2 * s, 2 * s + 1
-        for j in range(k):
-            flat = cursor + j
-            ax_gt, ax_pred = axes[row_gt, j], axes[row_pred, j]
-            ax_gt.imshow(gt_np[flat])
-            ax_pred.imshow(pred_np[flat])
-            item_idx = int(idx_t[j].item())
-            loss_val = float(losses_cpu[item_idx].item())
-            gid = int(groups_cpu[item_idx].item())
-            try:
-                glabel = dataset.group_label(gid)
-            except Exception:
-                glabel = f"gid={gid}"
-            ax_gt.set_title(f"{glabel}\nL={loss_val:.4f}", fontsize=7)
-            for ax in (ax_gt, ax_pred):
-                ax.set_xticks([])
-                ax.set_yticks([])
-        axes[row_gt, 0].set_ylabel(f"{label}\norig", fontsize=9)
-        axes[row_pred, 0].set_ylabel(f"{label}\nrecon", fontsize=9)
-        cursor += k
+    fig = Figure(figsize=(max(4, n_cols * 1.8), 1.8 * n_rows + 0.8))
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(n_rows, n_cols, squeeze=False)
+
+    def _draw_cell(row: int, e: int, gi: int, show_ds_name: bool = False) -> None:
+        flat = seen[gi]
+        ax_gt   = axes[row, 2 * e]
+        ax_pred = axes[row, 2 * e + 1]
+        ax_gt.imshow(gt_np[flat])
+        ax_pred.imshow(pred_np[flat])
+        loss_val = float(losses_cpu[gi].item())
+        gid = int(groups_cpu[gi].item())
+        try:
+            glabel = dataset.group_label(gid)
+        except Exception:
+            glabel = f"gid={gid}"
+        title_lines = (
+            [dataset.config.stroke_datasets[e].config.name] if show_ds_name else []
+        ) + [f"{glabel}", f"L={loss_val:.4f}"]
+        ax_gt.set_title("\n".join(title_lines), fontsize=6)
+        for ax in (ax_gt, ax_pred):
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+    def _blank_cell(row: int, e: int, show_ds_name: bool = False) -> None:
+        for sub_col in (2 * e, 2 * e + 1):
+            ax = axes[row, sub_col]
+            if show_ds_name and sub_col == 2 * e:
+                ax.set_title(
+                    dataset.config.stroke_datasets[e].config.name, fontsize=6
+                )
+            ax.set_axis_off()
+
+    for e in range(N_ds):
+        # Row 0: best
+        if ds_best[e] is not None:
+            _draw_cell(0, e, ds_best[e], show_ds_name=True)
+        else:
+            _blank_cell(0, e, show_ds_name=True)
+
+        # Rows 1…V: random
+        for j, rg in enumerate(ds_rands[e]):
+            if rg is not None:
+                _draw_cell(1 + j, e, rg)
+            else:
+                _blank_cell(1 + j, e)
+
+        # Row V+1: worst
+        if ds_worst[e] is not None:
+            _draw_cell(V + 1, e, ds_worst[e])
+        else:
+            _blank_cell(V + 1, e)
+
+        # Label the GT/recon columns at the top of the first dataset only.
+        if e == 0:
+            axes[0, 0].set_ylabel(f"{row_labels[0]}\nGT", fontsize=8)
+            axes[0, 1].set_ylabel(f"{row_labels[0]}\nrecon", fontsize=8)
+            for row in range(1, n_rows):
+                axes[row, 0].set_ylabel(f"{row_labels[row]}\nGT", fontsize=8)
+                axes[row, 1].set_ylabel("recon", fontsize=7)
 
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()

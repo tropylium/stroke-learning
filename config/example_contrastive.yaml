@@ -165,7 +165,7 @@ wandb:
   test_interval: 20
   # Number of (original, reconstruction) example pairs per stroke type in the
   # reconstruction grid. 
-  vis_batch_size: 3
+  vis_batch_size: 2
 
 hydra:
   output_subdir: null

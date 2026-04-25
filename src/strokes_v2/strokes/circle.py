@@ -1,14 +1,16 @@
 import drawsvg
 
-from ..stroke import Color, Length, LengthGen, Position, Stroke, register
+from ..stroke import Color, Length, LengthGen, Position, PositionCentralBias, Stroke, register
+from ..stroke import LengthTriangular
 
 
 @register("circle")
 class Circle(Stroke):
     center: Position
+    center_gen = PositionCentralBias(bias=2.0)
     fill_color: Color
     radius: Length
-    radius_gen = LengthGen(bias="small")
+    radius_gen = LengthTriangular(lo=0.1, mode=0.15, hi=0.3)
 
     def draw(self, drawing: drawsvg.Drawing) -> drawsvg.Drawing:
         cx, cy = self.center.scale(drawing.width)

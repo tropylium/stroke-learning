@@ -4,10 +4,10 @@ from ..stroke import (
     Angle,
     Color,
     Length,
-    LengthGen,
+    LengthTriangular,
     Position,
     Special,
-    SpecialGen,
+    PositionCentralBias,
     Stroke,
     register,
 )
@@ -19,8 +19,9 @@ class SimpleGradient(Stroke):
     color_end: Color
     orientation: Angle
     center: Position
+    center_gen = PositionCentralBias(bias=2.0)
     radius: Length
-    radius_gen = LengthGen(bias="small")
+    radius_gen = LengthTriangular(lo=0.1, mode=0.15, hi=0.4)
 
     def draw(self, drawing: drawsvg.Drawing) -> drawsvg.Drawing:
         canvas_size = drawing.width

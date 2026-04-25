@@ -1,14 +1,15 @@
 import drawsvg
 
-from ..stroke import (Angle, Color, Length, LengthGen, Position, Stroke,
+from ..stroke import (Angle, Color, Length, LengthGen, LengthTriangular, Position, PositionCentralBias, Stroke,
                       register)
 
 
 @register("rotate_square")
 class RotateSquare(Stroke):
     center: Position
+    center_gen = PositionCentralBias(bias=2.0)
     size: Length
-    size_gen = LengthGen(bias="small")
+    size_gen = LengthTriangular(lo=0.2, mode=0.3, hi=0.6)
     rotation: Angle
     color: Color
 

@@ -1,6 +1,6 @@
 import drawsvg
 
-from ..stroke import Color, Length, LengthGen, Position, Stroke, register
+from ..stroke import Color, Length, LengthTriangular, Position, Stroke, register
 
 
 @register("line")
@@ -9,7 +9,7 @@ class Line(Stroke):
     end_point: Position
     stroke_color: Color
     stroke_width: Length
-    stroke_width_gen = LengthGen(bias="small")
+    stroke_width_gen = LengthTriangular(lo=0.05, mode=0.15, hi=0.4)
 
     def draw(self, drawing: drawsvg.Drawing) -> drawsvg.Drawing:
         sx, sy = self.start_point.scale(drawing.width)

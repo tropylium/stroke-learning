@@ -501,7 +501,8 @@ class StrokeDataset(Dataset):
         else:
             self.latents = None
 
-        self.variant_labels: list[str] = _dedup_adjacent(raw_labels)[:kept_variants]
+        deduped = _dedup_adjacent(raw_labels) if S < E else raw_labels
+        self.variant_labels: list[str] = deduped[:kept_variants]
 
         logger.info(
             f"Loaded {len(self)} variant(s) × {E} examples from {save_dir} "
