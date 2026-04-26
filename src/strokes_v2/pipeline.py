@@ -139,8 +139,8 @@ def _parse_fixed_stage(args_str: str) -> FixedStage:
             _require_phase(phase, before="count", arg=arg)
             lo_s, hi_s = arg.split("-")
             lo, hi = int(lo_s), int(hi_s)
-            if lo < 1:
-                raise ValueError(f"fixed(): range lo must be >= 1, got {lo}.")
+            if lo < 0:
+                raise ValueError(f"fixed(): range lo must be >= 0, got {lo}.")
             if hi < lo:
                 raise ValueError(f"fixed(): range hi must be >= lo, got {lo}-{hi}.")
             count = (lo, hi)

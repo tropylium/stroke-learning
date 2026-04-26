@@ -295,8 +295,18 @@ def test_getitem_model_params_with_fixed(fixed_dataset_dir):
 
 
 def test_load_max_variants(fixed_dataset_dir):
-    ds = StrokeDataset.load_from_dir(fixed_dataset_dir, logger, mode="images", max_variants=4)
+    # fixture has E=4; max_examples=16 → 4 variants
+    ds = StrokeDataset.load_from_dir(fixed_dataset_dir, logger, mode="images", max_examples=16)
     assert len(ds) == 4
+
+
+def test_load_max_examples_single_variant(dataset_dir):
+    # single-variant fixture has E=length=24; max_examples=10 → 1 variant × 10 examples
+    ds = StrokeDataset.load_from_dir(dataset_dir, logger, mode="images", max_examples=10)
+    assert len(ds) == 1
+    params, images = ds[0]
+    assert params.shape[0] == 10
+    assert images.shape[0] == 10
 
 
 def test_variant_label_multi_variant(fixed_dataset_dir):

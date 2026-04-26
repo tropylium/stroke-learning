@@ -39,7 +39,7 @@ def _split_range(ds: StrokeDataset, frac: float) -> tuple[tuple[int, int], tuple
     separation is the job of a separate ``unseen_strokes`` loader — this
     helper only partitions the training-stroke pool.
     """
-    E = ds.config.examples_per_variant
+    E = ds.examples_per_variant
     n_train = max(1, int(E * frac))
     n_train = min(n_train, E - 1)  # keep >=1 example for the test split
     return (0, n_train), (n_train, E)
@@ -65,8 +65,11 @@ def setup_datasets(
     """
     cpu = torch.device("cpu")
     stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
-        for d in cfg.stroke_dataset_dirs
+        StrokeDataset.load_from_dir(
+            Path(d), logger=logger, device=cpu, mode="latents",
+            max_examples=entry.max_examples,
+        )
+        for d, entry in zip(cfg.stroke_dataset_dirs, cfg.strokes)
     ]
 
     frac = cfg.training.stroke_train_fraction
@@ -78,7 +81,7 @@ def setup_datasets(
         test_ranges.append(te)
         logger.info(
             f"  stroke_datasets[{i}] ({ds.config.name}): "
-            f"K={ds.config.num_variants}, E={ds.config.examples_per_variant} | "
+            f"K={ds.config.num_variants}, E={ds.examples_per_variant} | "
             f"{tr[1] - tr[0]} train / {te[1] - te[0]} test examples per variant "
             f"(fraction={frac})"
         )
@@ -152,8 +155,11 @@ def setup_unseen_loader(
 
     cpu = torch.device("cpu")
     unseen_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=cpu, mode="latents")
-        for d in cfg.unseen_stroke_dataset_dirs
+        StrokeDataset.load_from_dir(
+            Path(d), logger=logger, device=cpu, mode="latents",
+            max_examples=entry.max_examples,
+        )
+        for d, entry in zip(cfg.unseen_stroke_dataset_dirs, cfg.unseen_strokes)
     ]
     total_groups = sum(ds.config.num_variants for ds in unseen_datasets)
     if total_groups < 2:

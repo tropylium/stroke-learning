@@ -284,15 +284,14 @@ class ContrastiveDataset(Dataset):
         """
         ds = self.config.stroke_datasets[entry_idx]
         K = ds.config.num_variants
-        E = ds.config.examples_per_variant
         rng_cfg = self.config.stroke_ranges
 
         variant_idx = int(torch.randint(0, K, (1,), generator=rng).item())
-        pool_params, pool_latents = ds[variant_idx]   # (E, P, 4), (E, C, H, W)
+        pool_params, pool_latents = ds[variant_idx]   # (actual_E, P, 4), (actual_E, C, H, W)
         if rng_cfg is not None:
             start, end = rng_cfg[entry_idx]
         else:
-            start, end = 0, E
+            start, end = 0, ds.examples_per_variant
         perm = torch.randperm(end - start, generator=rng)[:n_draw] + start
 
         return pool_params, pool_latents, variant_idx, perm

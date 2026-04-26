@@ -18,6 +18,7 @@ class StrokeEntry(BaseModel):
 
     name: str
     weight: float = Field(default=1.0, ge=0.0)
+    max_examples: int | None = Field(default=None, gt=0)
 
 
 def _derive_weights(weights: list[float], field: str) -> list[float]:

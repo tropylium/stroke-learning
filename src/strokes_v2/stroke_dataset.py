@@ -419,12 +419,12 @@ class StrokeDataset(Dataset):
         logger: logging.Logger,
         device: torch.device = None,
         mode: StrokeDatasetMode = "latents",
-        max_variants: int | None = None,
+        max_examples: int | None = None,
     ) -> "StrokeDataset":
         config = StrokeDatasetConfig.load(save_dir / cls.CONFIG_FILE)
         return cls(
             config, save_dir, logger,
-            device=device, mode=mode, max_variants=max_variants,
+            device=device, mode=mode, max_examples=max_examples,
         )
 
     def __init__(
@@ -434,7 +434,7 @@ class StrokeDataset(Dataset):
         logger: logging.Logger,
         device: torch.device = None,
         mode: StrokeDatasetMode = "latents",
-        max_variants: int | None = None,
+        max_examples: int | None = None,
     ) -> None:
         self.config = config
         self.save_dir = save_dir
@@ -445,8 +445,17 @@ class StrokeDataset(Dataset):
         S = config.shard_size
         V = config.num_variants
 
-        kept_variants = V if max_variants is None else min(max_variants, V)
-        kept_examples = kept_variants * E
+        total = V * E
+        if V == 1:
+            # Single-variant: max_examples limits examples within the one variant.
+            kept_examples = min(max_examples, total) if max_examples is not None else total
+            kept_variants = 1
+            actual_E = kept_examples
+        else:
+            # Multi-variant: floor to the nearest complete variant boundary.
+            kept_examples = total if max_examples is None else min(max_examples // E * E, total)
+            kept_variants = kept_examples // E
+            actual_E = E
         # Under the alignment validator this always evaluates cleanly, but
         # ceil keeps the "shard_size > kept_examples" edge (S=2000, one small
         # variant) working without a special case.
@@ -481,23 +490,23 @@ class StrokeDataset(Dataset):
                     line for line in variants_path.read_text().splitlines() if line
                 )
 
-        # Flat over examples → reshape to (kept_variants, E, ...).
+        # Flat over examples → reshape to (kept_variants, actual_E, ...).
         params_flat = torch.cat(params_parts, dim=0)[:kept_examples]
         self.params = params_flat.view(
-            kept_variants, E, *params_flat.shape[1:]
+            kept_variants, actual_E, *params_flat.shape[1:]
         ).to(self.device)
 
         if images_parts:
             images_flat = np.concatenate(images_parts, axis=0)[:kept_examples]
-            images_np = images_flat.reshape(kept_variants, E, *images_flat.shape[1:])
+            images_np = images_flat.reshape(kept_variants, actual_E, *images_flat.shape[1:])
             self.images = torch.from_numpy(images_np).float().div(255.0).to(self.device)
         else:
             self.images = None
 
         if latents_parts:
             latents_flat = np.concatenate(latents_parts, axis=0)[:kept_examples]
-            latents_np = latents_flat.reshape(kept_variants, E, *latents_flat.shape[1:])
-            self.latents = torch.from_numpy(latents_np).to(self.device)
+            latents_np = latents_flat.reshape(kept_variants, actual_E, *latents_flat.shape[1:])
+            self.latents = torch.from_numpy(latents_np).to(self.device).clone()
         else:
             self.latents = None
 
@@ -505,7 +514,7 @@ class StrokeDataset(Dataset):
         self.variant_labels: list[str] = deduped[:kept_variants]
 
         logger.info(
-            f"Loaded {len(self)} variant(s) × {E} examples from {save_dir} "
+            f"Loaded {len(self)} variant(s) × {actual_E} examples from {save_dir} "
             f"(mode={mode!r})"
         )
 
@@ -523,6 +532,11 @@ class StrokeDataset(Dataset):
 
     def __len__(self) -> int:
         return self.params.shape[0]
+
+    @property
+    def examples_per_variant(self) -> int:
+        """Actual loaded examples per variant (may be less than config value when max_examples is set)."""
+        return self.params.shape[1]
 
     @property
     def num_params(self) -> int:
