@@ -13,6 +13,7 @@ from .sector import Sector
 from .shape import Shape
 from .simple_gradient import SimpleGradient
 from .triangle import Triangle
+from .checkerboard import Checkerboard
 
 __all__ = [
     "Arc",
@@ -30,4 +31,5 @@ __all__ = [
     "Shape",
     "RightTriangle",
     "RightTriFixedAngle",
+    "Checkerboard",
 ]

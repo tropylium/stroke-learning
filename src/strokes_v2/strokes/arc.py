@@ -3,7 +3,7 @@ from typing import Literal
 import drawsvg
 from pydantic import BaseModel
 
-from ..stroke import (Angle, Color, Length, LengthGen, Position, Stroke,
+from ..stroke import (Angle, Color, Length, LengthTriangular, Position, PositionCentralBias, Stroke,
                       register)
 
 
@@ -31,13 +31,14 @@ class Arc(Stroke):
     """
 
     center: Position
+    center_gen = PositionCentralBias(bias=2.0)
     size: Length
-    size_gen = LengthGen(bias="small")
+    size_gen = LengthTriangular(lo=0.2, mode=0.3, hi=0.6)
     start_angle: Angle
     end_angle: Angle
     color: Color
     stroke_width: Length
-    stroke_width_gen = LengthGen(bias="small", bias_weight=5.0)
+    stroke_width_gen = LengthTriangular(lo=0.05, mode=0.15, hi=0.4)
 
     class Config(BaseModel):
         mode: Literal["short", "long", "cw", "ccw"]
