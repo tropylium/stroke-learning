@@ -19,6 +19,7 @@ class StrokeEntry(BaseModel):
     name: str
     weight: float = Field(default=1.0, ge=0.0)
     max_examples: int | None = Field(default=None, gt=0)
+    recon_only: bool = False
 
 
 def _derive_weights(weights: list[float], field: str) -> list[float]:
@@ -50,6 +51,11 @@ class ContrastiveTrainingConfig(BaseModel):
     grad_clip: float = 1.0
 
     compile: bool = False
+
+    # Batch size for evaluation.  Defaults to train batch_size when None.
+    # Variable-prefix eval does E renderer passes per item, so a smaller
+    # eval batch avoids the rank-0 GPU memory spike without changing training.
+    eval_batch_size: int | None = Field(default=64, gt=0)
 
     # DataLoader worker count.  The stroke datasets live on CPU (see setup.py)
     # so __getitem__ is pure-CPU work and benefits from parallel workers.
@@ -174,6 +180,10 @@ class ContrastiveConfig(BaseModel):
     @property
     def stroke_weights(self) -> list[float]:
         return _derive_weights([s.weight for s in self.strokes], "strokes")
+
+    @property
+    def stroke_is_contrastive(self) -> list[bool]:
+        return [not s.recon_only for s in self.strokes]
 
     @property
     def unseen_stroke_weights(self) -> list[float]:

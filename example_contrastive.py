@@ -121,6 +121,17 @@ def main(hydra_cfg: DictConfig) -> None:
         f"loss_type={cfg.loss_type}, "
         f"lambda_contrastive={cfg.lambda_contrastive}, lambda_recon={cfg.lambda_recon}"
     )
+
+    # stroke_idx in each batch is a group_id (variant-level), so the mask must
+    # cover every variant, repeating each entry's flag across all its variants.
+    _entry_flags = cfg.stroke_is_contrastive  # one bool per entry
+    _per_group: list[bool] = []
+    for ei, ds in enumerate(run.dataset.config.stroke_datasets):
+        _per_group.extend([_entry_flags[ei]] * ds.config.num_variants)
+    stroke_is_contrastive = torch.tensor(_per_group, dtype=torch.bool, device=device)
+    if not stroke_is_contrastive.all():
+        recon_only_names = [s.name for s in cfg.strokes if s.recon_only]
+        logger.info(f"recon_only strokes ({len(recon_only_names)}): {recon_only_names}")
     logger.info(f"Scheduler: {cfg.training.scheduler}  warmup: {cfg.training.warmup_epochs} epochs")
     logger.info(
         f"LRs — stroke_embedder={cfg.training.lr_stroke_embedder:.2e} | "
@@ -179,6 +190,7 @@ def main(hydra_cfg: DictConfig) -> None:
     def _run_evaluate(
         dataloader,
         return_per_item: bool = False,
+        contrastive_mask: torch.Tensor | None = None,
     ) -> tuple[dict[str, float], dict[str, torch.Tensor]]:
         """Run evaluate() and reduce scalars across ranks.
 
@@ -198,17 +210,29 @@ def main(hydra_cfg: DictConfig) -> None:
             lambda_contrastive=cfg.lambda_contrastive,
             lambda_recon=cfg.lambda_recon,
             loss_type=cfg.loss_type,
-            stroke_is_contrastive=None,
+            stroke_is_contrastive=contrastive_mask,
             recon_as_negatives=cfg.recon_as_negatives,
-            variable_prefix=cfg.variable_prefix,
+            variable_prefix=True,  # always on at eval to surface per-k recon metrics
             return_per_item=return_per_item,
         )
         if return_per_item:
             scalars, per_item = out
-            gathered = {
-                k: accelerator.gather_for_metrics(v).detach().cpu()
-                for k, v in per_item.items()
-            }
+            # per_item_recon / per_item_group_id: gather across all ranks so
+            # per-dataset statistics are accurate over the full test set.
+            # Large latent/param tensors: keep rank-local on CPU to avoid the
+            # rank-0 GPU memory spike from centralising them.
+            # _local variants are stored alongside so reconstruction_grid_by_rank_figure
+            # can index into va_latents (rank-local) with consistent indices.
+            _vis_keys = {"va_latents", "vb_latents", "va_params", "vb_params"}
+            gathered = {}
+            for k, v in per_item.items():
+                if k in _vis_keys:
+                    gathered[k] = v  # rank-local CPU
+                else:
+                    gathered[f"{k}_local"] = v.cpu()  # rank-local, for vis indexing
+                    gathered[k] = accelerator.gather_for_metrics(
+                        v.to(device)
+                    ).detach().cpu()
             return _reduce(scalars), gathered
         return _reduce(out), {}
 
@@ -252,6 +276,12 @@ def main(hydra_cfg: DictConfig) -> None:
         step: int,
     ) -> None:
         import matplotlib.pyplot as plt
+        # Use rank-local recon/group_id so indices align with rank-local latents.
+        vis_items = {
+            **per_item,
+            "per_item_recon":    per_item["per_item_recon_local"],
+            "per_item_group_id": per_item["per_item_group_id_local"],
+        }
         fig = reconstruction_grid_by_rank_figure(
             run.stroke_embedder,
             run.image_embedder,
@@ -259,7 +289,7 @@ def main(hydra_cfg: DictConfig) -> None:
             run.renderer,
             run.vae,
             dataset,
-            per_item,
+            vis_items,
             device,
             k_per_rank=cfg.wandb.vis_batch_size or 3,
             # Resample "random" per-epoch so the middle rows vary across epochs
@@ -355,7 +385,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 grad_clip=cfg.training.grad_clip,
                 renderer_subsample=cfg.training.renderer_subsample,
                 profiler=prof,
-                stroke_is_contrastive=None,
+                stroke_is_contrastive=stroke_is_contrastive,
                 recon_as_negatives=cfg.recon_as_negatives,
                 variable_prefix=cfg.variable_prefix,
             )
@@ -376,7 +406,7 @@ def main(hydra_cfg: DictConfig) -> None:
         # images on wandb when ``epochs`` was a multiple of
         # ``test_interval``).
         if epoch % cfg.wandb.test_interval == 0 or epoch == cfg.training.epochs:
-            test, test_items = _run_evaluate(run.test_loader, return_per_item=True)
+            test, test_items = _run_evaluate(run.test_loader, return_per_item=True, contrastive_mask=stroke_is_contrastive)
             log_dict: dict = {f"test/{k}": v for k, v in test.items()}
 
             unseen = None
@@ -475,7 +505,7 @@ def main(hydra_cfg: DictConfig) -> None:
                 loss_type=cfg.loss_type,
                 grad_clip=cfg.training.grad_clip,
                 renderer_subsample=cfg.training.renderer_subsample,
-                stroke_is_contrastive=None,
+                stroke_is_contrastive=stroke_is_contrastive,
                 recon_as_negatives=cfg.recon_as_negatives,
                 variable_prefix=cfg.variable_prefix,
             )

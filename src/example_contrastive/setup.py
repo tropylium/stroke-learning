@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,34 @@ LATENT_CHANNELS = 4  # SD VAE always has 4 channels
 # ---------------------------------------------------------------------------
 # Dataset
 # ---------------------------------------------------------------------------
+
+def _load_datasets_parallel(
+    dirs: list[str],
+    entries,
+    logger: logging.Logger,
+) -> list[StrokeDataset]:
+    """Load multiple StrokeDatasets concurrently using threads.
+
+    File I/O and npz decompression release the GIL, so threads give real
+    parallelism here.  Results are returned in the same order as ``dirs``.
+    """
+    cpu = torch.device("cpu")
+    results: list[StrokeDataset | None] = [None] * len(dirs)
+
+    def _load(i: int, d: str, entry) -> tuple[int, StrokeDataset]:
+        return i, StrokeDataset.load_from_dir(
+            Path(d), logger=logger, device=cpu, mode="latents",
+            max_examples=entry.max_examples,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(len(dirs), 8)) as pool:
+        futures = {pool.submit(_load, i, d, e): i for i, (d, e) in enumerate(zip(dirs, entries))}
+        for fut in as_completed(futures):
+            i, ds = fut.result()
+            results[i] = ds
+
+    return results  # type: ignore[return-value]
+
 
 def _split_range(ds: StrokeDataset, frac: float) -> tuple[tuple[int, int], tuple[int, int]]:
     """Train/test range over the example axis for one stroke dataset.
@@ -63,14 +92,7 @@ def setup_datasets(
     context), and so that the per-step H→D transfer is a single pinned async
     copy rather than many tiny implicit index-tensor transfers.
     """
-    cpu = torch.device("cpu")
-    stroke_datasets = [
-        StrokeDataset.load_from_dir(
-            Path(d), logger=logger, device=cpu, mode="latents",
-            max_examples=entry.max_examples,
-        )
-        for d, entry in zip(cfg.stroke_dataset_dirs, cfg.strokes)
-    ]
+    stroke_datasets = _load_datasets_parallel(cfg.stroke_dataset_dirs, cfg.strokes, logger)
 
     frac = cfg.training.stroke_train_fraction
     train_ranges: list[tuple[int, int]] = []
@@ -116,7 +138,8 @@ def setup_datasets(
         seed_hash=seed_hash,
     )
 
-    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    bs      = batch_size if batch_size is not None else cfg.training.batch_size
+    eval_bs = cfg.training.eval_batch_size if cfg.training.eval_batch_size is not None else bs
     nw = cfg.training.num_workers
     train_loader = DataLoader(
         train_dataset,
@@ -128,7 +151,7 @@ def setup_datasets(
     )
     test_loader = DataLoader(
         test_dataset,
-        batch_size=bs,
+        batch_size=eval_bs,
         drop_last=True,
         num_workers=nw,
         pin_memory=(nw > 0),
@@ -153,14 +176,7 @@ def setup_unseen_loader(
     if not cfg.unseen_stroke_dataset_dirs:
         return None, None
 
-    cpu = torch.device("cpu")
-    unseen_datasets = [
-        StrokeDataset.load_from_dir(
-            Path(d), logger=logger, device=cpu, mode="latents",
-            max_examples=entry.max_examples,
-        )
-        for d, entry in zip(cfg.unseen_stroke_dataset_dirs, cfg.unseen_strokes)
-    ]
+    unseen_datasets = _load_datasets_parallel(cfg.unseen_stroke_dataset_dirs, cfg.unseen_strokes, logger)
     total_groups = sum(ds.config.num_variants for ds in unseen_datasets)
     if total_groups < 2:
         logger.warning(
@@ -182,11 +198,11 @@ def setup_unseen_loader(
         allow_single_type=True,
     )
     unseen_dataset = ContrastiveDataset(dataset_cfg, logger=logger)
-    bs = batch_size if batch_size is not None else cfg.training.batch_size
+    eval_bs = cfg.training.eval_batch_size if cfg.training.eval_batch_size is not None else cfg.training.batch_size
     nw = cfg.training.num_workers
     unseen_loader = DataLoader(
         unseen_dataset,
-        batch_size=bs,
+        batch_size=eval_bs,
         drop_last=True,
         num_workers=nw,
         pin_memory=(nw > 0),
@@ -970,12 +986,12 @@ def evaluate(
             # granularity of one dataloader item, so ranking / per-dataset
             # aggregation and group_id attribution line up one-to-one.
             per_item = ((pred_be - gt_be) ** 2).mean(dim=(1, 2, 3, 4))
-            per_item_recon_chunks.append(per_item.detach())
-            per_item_group_chunks.append(stroke_idx.detach())
-            va_lat_chunks.append(va_latents.detach())
-            va_par_chunks.append(va_params.detach())
-            vb_lat_chunks.append(vb_latents.detach())
-            vb_par_chunks.append(vb_params.detach())
+            per_item_recon_chunks.append(per_item.detach())   # gathered on device
+            per_item_group_chunks.append(stroke_idx.detach()) # gathered on device
+            va_lat_chunks.append(va_latents.detach().cpu())
+            va_par_chunks.append(va_params.detach().cpu())
+            vb_lat_chunks.append(vb_latents.detach().cpu())
+            vb_par_chunks.append(vb_params.detach().cpu())
 
         if variable_prefix:
             # Mean over B, C, H, W — keep E axis so we can report per-prefix.
