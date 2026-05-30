@@ -26,7 +26,7 @@ from .stroke_embedders import (
     ParamTokenEmbedderConfig,
 )
 from .stroke_params import (Color, ColorGen, Length, LengthGen, Position,
-                            PositionGen, Special, SpecialGen, StrokeParameter,
+                            PositionGen, Angle, AngleGen, Special, SpecialGen, StrokeParameter,
                             StrokeParameterGen)
 from .strokes import Circle
 from .utils import drawsvg_to_pil, load_autoencoder, pil_to_tensor, stroke_to_pil, tensor_to_pil, vae_decode, vae_encode_rgba
@@ -49,6 +49,8 @@ __all__ = [
     "ColorGen",
     "Length",
     "LengthGen",
+    "Angle",
+    "AngleGen",
     "Special",
     "SpecialGen",
     "Circle",

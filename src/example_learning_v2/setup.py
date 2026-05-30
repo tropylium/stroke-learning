@@ -59,19 +59,21 @@ def setup_datasets(
     accelerator.process_index so each process generates distinct samples.
     """
     stroke_datasets = [
-        StrokeDataset.load_from_dir(Path(d), logger=logger, device=device, mode="latents")
+        StrokeDataset.load_from_dir(Path(d), logger=logger, mode="latents")
         for d in cfg.stroke_dataset_dirs
     ]
 
     frac = cfg.training.stroke_train_fraction
-    train_ranges = [(0, int(len(ds) * frac)) for ds in stroke_datasets]
-    test_ranges  = [(int(len(ds) * frac), len(ds)) for ds in stroke_datasets]
+    # for ds in stroke_datasets:
+    #     print(ds.config.name, len(ds))
+    train_ranges = [(0, int(len(ds)* ds.examples_per_variant * frac)) for ds in stroke_datasets]
+    test_ranges  = [(int(len(ds)* ds.examples_per_variant * frac), len(ds) * ds.examples_per_variant) for ds in stroke_datasets]
 
     for i, ds in enumerate(stroke_datasets):
         n_train = train_ranges[i][1]
         n_test  = len(ds) - n_train
         logger.info(
-            f"  stroke_datasets[{i}] ({ds.config.stroke_name}): "
+            f"  stroke_datasets[{i}] ({ds.config.name}): "
             f"{n_train} train strokes / {n_test} test strokes "
             f"(of {len(ds)} total, fraction={frac})"
         )

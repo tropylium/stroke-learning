@@ -220,10 +220,10 @@ class ExampleLearningV2Dataset(Dataset):
             indices = torch.randint(len(ds), (n,), generator=rng)
 
         # Gather latents: (n, C, H, W)
-        latents = ds.latent_tensors[indices]
+        latents = ds.latents[0, indices]
 
         # Gather params: (n, num_params, 4) then apply augment pipeline
-        params = ds.stroke_param_tensors[indices]   # (n, num_params, 4)
+        params = ds.params[0, indices]   # (n, num_params, 4)
         for aug in self._augments[index]:
             params = aug.tensor_forward(params)
 

@@ -1089,23 +1089,23 @@ def similarity_grid_figure(
     C = len(col_labels)
 
     # Keep cells roughly square by scaling the figure to the matrix shape.
-    fig = Figure(figsize=(max(4, C * 0.9), max(4, R * 0.9)))
+    fig = Figure(figsize=(max(4, C * 0.9), max(4, R * 0.9)), dpi=300)
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(1, 1, 1)
     im = ax.imshow(sim, vmin=-1.0, vmax=1.0, cmap="RdBu_r", aspect="equal")
     ax.set_xticks(range(C))
     ax.set_yticks(range(R))
-    ax.set_xticklabels(col_labels, rotation=45, ha="right", fontsize=8)
-    ax.set_yticklabels(labels, fontsize=8)
-    ax.set_xlabel(x_label, fontsize=9)
-    ax.set_ylabel(y_label, fontsize=9)
+    ax.set_xticklabels(col_labels, rotation=45, ha="right", fontsize=12)
+    ax.set_yticklabels(labels, fontsize=12)
+    ax.set_xlabel(x_label, fontsize=18)
+    ax.set_ylabel(y_label, fontsize=18)
     for i in range(R):
         for j in range(C):
             ax.text(j, i, f"{sim[i, j]:.2f}", ha="center", va="center",
-                    fontsize=6, color="black")
+                    fontsize=8, color="black")
     if col_split is not None and 0 < col_split < C:
         # Vertical dashed separator between column groups.
-        ax.axvline(col_split - 0.5, color="black", linestyle="--", linewidth=1.0)
+        ax.axvline(col_split - 0.5, color="lime", linestyle="--",linewidth=3.0)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     ax.set_title(title)
     fig.tight_layout()
@@ -1267,6 +1267,8 @@ def sample_eval_views(
     labels: list[str] = []
 
     for k, ds in enumerate(dataset.config.stroke_datasets):
+        # if ds.config.name not in ["circle", "rectangle_corners", "line"]:
+        #     continue
         va_lat, va_par, vb_lat, vb_par, vis_lat, vis_par = dataset.sample_by_entry_idx(
             k, seed=seed, vis_batch_size=vis_batch_size,
         )
@@ -1439,14 +1441,14 @@ def reconstruction_grid_figure(
                 ax.set_xticks([])
                 ax.set_yticks([])
         axes[k, 0].set_ylabel(
-            labels[k], fontsize=8, rotation=0, ha="right", va="center", labelpad=2,
+            labels[k], fontsize=18, rotation=0, ha="right", va="center", labelpad=2,
         )
 
     for n in range(N):
-        axes[0, n].set_title("gt" if n == 0 else "", fontsize=9)
-        axes[0, n + N].set_title("render" if n == 0 else "", fontsize=9)
+        axes[0, n].set_title("gt" if n == 0 else "", fontsize=18)
+        axes[0, n + N].set_title("render" if n == 0 else "", fontsize=18)
 
-    fig.suptitle(title, fontsize=10)
+    fig.suptitle(title, fontsize=18)
     fig.tight_layout()
     return fig
 
